@@ -44,6 +44,17 @@ inline void secure_clear(std::vector<uint8_t>& v) {
     }
 }
 
+inline void secure_clear(void* p, size_t n) {
+    if (!p || n == 0) return;
+    #if defined(_WIN32)
+    SecureZeroMemory(p, n);
+    #else
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    while (n--) *vp++ = 0;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    #endif
+}
+
 // ============================================================================
 // 3. CORRECTED SHA-256 IMPLEMENTATION
 // ============================================================================
@@ -152,7 +163,8 @@ public:
         }
         
         inner.update(ipad, 64);
-        secure_clear(*reinterpret_cast<std::vector<uint8_t>*>(&k));
+        secure_clear(k, sizeof(k));
+        secure_clear(ipad, sizeof(ipad));
     }
 
     void reset() {

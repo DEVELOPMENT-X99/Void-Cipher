@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "Void Cipher Chronicles: A Cryptographic Retrospective"
+type: software
+authors:
+  - name: "DEVELOPMENT-X99"
+repository-code: "https://github.com/DEVELOPMENT-X99/Void-Cipher"
+license: MIT
+keywords: [cryptography, cryptanalysis, aead, educational]
