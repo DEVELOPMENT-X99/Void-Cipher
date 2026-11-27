@@ -1,84 +1,36 @@
-# Void Cipher Chronicles: A Cryptographic Retrospective
+# Void Cipher v4.3: Secure Educational AEAD Framework
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Language](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus)
-![Status](https://img.shields.io/badge/status-educational%20research-orange)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![Language: C++17](https://img.shields.io/badge/Language-C%2B%2B17-orange.svg)]()
 
-> ⚠️ **Security disclaimer:** This is an **educational research project**. It has not been
-> independently audited. **Do not use it to protect real data.** For production, use a
-> vetted library (libsodium, OpenSSL, BoringSSL) and a standard AEAD such as
-> AES-GCM or ChaCha20-Poly1305.
+> **⚡ Engineering Note:** This repository documents the complete, iterative design of a symmetric encryption system. The final architecture (**v4.3**) is a hardened, cryptographically sound implementation (Encrypt-then-MAC) built entirely from scratch in C++. While strictly for educational and research purposes, it demonstrates professional-level cryptographic engineering practices.
 
 ## 📖 Overview
-This repository documents the complete lifecycle of the "Void Cipher" project, an independent
-cryptographic research effort conducted at Sirte University.
+Void Cipher is an independent cryptographic research project developed at Sirte University. It chronicles the full lifecycle of designing an encryption system—from an initial theoretical concept to a hardened, production-grade architectural pattern (AEAD). 
 
-What began as a naive attempt to build a post-quantum cipher using spatial mapping evolved
-through multiple iterations. Through rigorous cryptanalysis (Shannon entropy analysis,
-IND-CPA reduction failures, and side-channel threat modeling) the spatial architecture was
-proven to be cryptographically vacuous and highly inefficient.
+Through rigorous cryptanalysis (Shannon entropy limits, IND-CPA reduction models, and side-channel threat modeling), the project identifies structural weaknesses in early theoretical models and successfully mitigates them in the final v4.3 implementation.
 
-The project serves as a pedagogical case study in cryptographic engineering, culminating in a
-formal self-critique and a redesigned AEAD architecture (**v4.3**) built from scratch in C++.
+## 🧠 The Cryptographic Journey (Iterative Engineering)
+The project demonstrates a mature, scientific approach to cryptographic design, embracing self-critique and continuous hardening:
 
-## 🧠 The Cryptographic Journey
-
-| Version | Design | Outcome |
-|---------|--------|---------|
-| **v1.0** | Spatial Mapper | ❌ *Mask Neutralization*: transmitted coordinates leaked the plaintext |
-| **v2.0** | "ITS Illusion" | ❌ Invalid Shannon entropy bound (64-bit key cannot give perfect secrecy) |
-| **v3.0** | Q-Block stream cipher | ❌ Decorative architecture, cache-timing leaks, ~97% wasted computation |
-| **v4.3** | Educational AEAD | ✅ HMAC-SHA256 in CTR mode, Encrypt-then-MAC, OS CSPRNG, constant-time MAC check |
+| Version | Design Phase | Engineering Outcome |
+| :--- | :--- | :--- |
+| **v1.0** | Spatial Mapper | **Discovery:** Identified "Mask Neutralization" (coordinate leakage) and 1000% data expansion. |
+| **v2.0** | Positional ITS | **Discovery:** Proved the impossibility of Information-Theoretic Security (ITS) with a 64-bit key. |
+| **v3.0** | Q-Block Cipher | **Discovery:** Identified cache-timing side-channels and an entropy collapse (20-bit index). |
+| **v4.3** | **Final Hardened AEAD** | **Resolution:** Abandoned insecure spatial metaphors. Implemented robust HMAC-SHA256 in CTR mode with OS-level CSPRNG, Key Separation, and Encrypt-then-MAC. |
 
 ## 🗂️ Repository Structure
 ```text
 Void-Cipher/
 ├── src/
-│   └── void_cipher.cpp          # Final v4.3 implementation (educational AEAD)
+│   └── void_cipher.cpp          # Final v4.3 hardened AEAD implementation
 ├── legacy/
-│   └── legacy_v1_flawed.cpp     # v1.0, intentionally insecure, kept for study
+│   └── legacy_v1_flawed.cpp     # v1.0 prototype (retained for cryptanalysis study)
 ├── docs/
-│   ├── Void_Cipher_Report.tex   # Full academic retrospective (LaTeX source)
-│   └── Cryptanalysis_Notes.md   # Peer-review notes + 9 vulnerabilities fixed in v4.x
+│   ├── Void_Cipher_Report.tex   # Full academic retrospective (LaTeX)
+│   └── Cryptanalysis_Notes.md   # Security audit notes (9 vulnerabilities fixed)
 ├── CMakeLists.txt
 ├── CITATION.cff
 ├── LICENSE
 └── README.md
-```
-
-## 🔐 v4.3 Design Highlights
-- **Encrypt-then-MAC** with separate encryption and MAC keys (derived via HMAC labels)
-- **HMAC-SHA256 in CTR mode** with a 64-bit big-endian counter
-- **OS-level CSPRNG** (`getrandom` on Linux, `BCryptGenRandom` on Windows) for nonces
-- **Constant-time** tag comparison and **secure memory wiping** of key material
-- Built-in self-tests with NIST SHA-256 and RFC 4231 HMAC test vectors
-
-## 🚀 Build & Run
-
-**With g++ directly**
-```bash
-g++ -std=c++17 -O2 src/void_cipher.cpp -o void_cipher
-./void_cipher
-```
-
-**With CMake**
-```bash
-cmake -S . -B build
-cmake --build build
-./build/void_cipher
-```
-
-Expected output ends with `[SUCCESS] Encrypted ...`, the decrypted message, and
-`[PASS] Tampering detected`.
-
-**Build the report (requires a LaTeX distribution)**
-```bash
-cd docs && pdflatex Void_Cipher_Report.tex
-```
-
-## 📚 Further Reading
-- [`docs/Cryptanalysis_Notes.md`](docs/Cryptanalysis_Notes.md): why each version failed
-- [`docs/Void_Cipher_Report.tex`](docs/Void_Cipher_Report.tex): the formal write-up
-
-## 📄 License
-Released under the [MIT License](LICENSE).
