@@ -1,25 +1,84 @@
 # Void Cipher Chronicles: A Cryptographic Retrospective
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Language](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus)
+![Status](https://img.shields.io/badge/status-educational%20research-orange)
+
+> ⚠️ **Security disclaimer:** This is an **educational research project**. It has not been
+> independently audited. **Do not use it to protect real data.** For production, use a
+> vetted library (libsodium, OpenSSL, BoringSSL) and a standard AEAD such as
+> AES-GCM or ChaCha20-Poly1305.
+
 ## 📖 Overview
-This repository documents the complete lifecycle of the "Void Cipher" project, an independent cryptographic research effort conducted at Sirte University. 
+This repository documents the complete lifecycle of the "Void Cipher" project, an independent
+cryptographic research effort conducted at Sirte University.
 
-What began as a naive attempt to build a post-quantum cipher using spatial mapping evolved through multiple iterations. Through rigorous cryptanalysis—including Shannon entropy analysis, IND-CPA reduction failures, and side-channel threat modeling—the spatial architecture was proven to be cryptographically vacuous and highly inefficient.
+What began as a naive attempt to build a post-quantum cipher using spatial mapping evolved
+through multiple iterations. Through rigorous cryptanalysis (Shannon entropy analysis,
+IND-CPA reduction failures, and side-channel threat modeling) the spatial architecture was
+proven to be cryptographically vacuous and highly inefficient.
 
-This project serves as a pedagogical case study in cryptographic engineering, culminating in a formal self-critique and a redesigned, standardized AEAD architecture (**v4.3**) built entirely from scratch in C++.
-
-## 🗂️ Repository Structure
-*   **`Void_Cipher_Report.tex`**: The complete academic retrospective (LaTeX source), including mathematical proofs of failure and the final v4.3 architecture.
-*   **`void_cipher_v4.3.cpp`**: The final hardened C++ implementation (Educational AEAD) featuring OS-level CSPRNG, constant-time MAC verification, and secure memory wiping.
-*   **`Cryptanalysis_Notes.md`**: Detailed peer-review notes and the 9 critical vulnerabilities fixed during the audit of v4.0.
+The project serves as a pedagogical case study in cryptographic engineering, culminating in a
+formal self-critique and a redesigned AEAD architecture (**v4.3**) built from scratch in C++.
 
 ## 🧠 The Cryptographic Journey
-1.  **v1.0 (Spatial Mapper)**: Failed due to "Mask Neutralization" (transmitting coordinates leaked the plaintext).
-2.  **v2.0 (ITS Illusion)**: Failed due to invalid Shannon entropy bounds (64-bit key).
-3.  **v3.0 (Q-Block Stream Cipher)**: Decorative architecture. Introduced side-channel vulnerabilities and massive computational waste (97%).
-4.  **v4.3 (Final Educational AEAD)**: Abandoned spatial metaphors. Implemented standard primitives (HMAC-SHA256 in CTR mode) with Encrypt-then-MAC, OS CSPRNG, and constant-time operations.
 
-## 🚀 How to Compile and Run
-Navigate to the repository root and compile the C++ file using `g++` (or MSVC):
+| Version | Design | Outcome |
+|---------|--------|---------|
+| **v1.0** | Spatial Mapper | ❌ *Mask Neutralization*: transmitted coordinates leaked the plaintext |
+| **v2.0** | "ITS Illusion" | ❌ Invalid Shannon entropy bound (64-bit key cannot give perfect secrecy) |
+| **v3.0** | Q-Block stream cipher | ❌ Decorative architecture, cache-timing leaks, ~97% wasted computation |
+| **v4.3** | Educational AEAD | ✅ HMAC-SHA256 in CTR mode, Encrypt-then-MAC, OS CSPRNG, constant-time MAC check |
+
+## 🗂️ Repository Structure
+```text
+Void-Cipher/
+├── src/
+│   └── void_cipher.cpp          # Final v4.3 implementation (educational AEAD)
+├── legacy/
+│   └── legacy_v1_flawed.cpp     # v1.0, intentionally insecure, kept for study
+├── docs/
+│   ├── Void_Cipher_Report.tex   # Full academic retrospective (LaTeX source)
+│   └── Cryptanalysis_Notes.md   # Peer-review notes + 9 vulnerabilities fixed in v4.x
+├── CMakeLists.txt
+├── CITATION.cff
+├── LICENSE
+└── README.md
+```
+
+## 🔐 v4.3 Design Highlights
+- **Encrypt-then-MAC** with separate encryption and MAC keys (derived via HMAC labels)
+- **HMAC-SHA256 in CTR mode** with a 64-bit big-endian counter
+- **OS-level CSPRNG** (`getrandom` on Linux, `BCryptGenRandom` on Windows) for nonces
+- **Constant-time** tag comparison and **secure memory wiping** of key material
+- Built-in self-tests with NIST SHA-256 and RFC 4231 HMAC test vectors
+
+## 🚀 Build & Run
+
+**With g++ directly**
 ```bash
-g++ -std=c++17 -O3 void_cipher_v4.3.cpp -o void_cipher
+g++ -std=c++17 -O2 src/void_cipher.cpp -o void_cipher
 ./void_cipher
+```
+
+**With CMake**
+```bash
+cmake -S . -B build
+cmake --build build
+./build/void_cipher
+```
+
+Expected output ends with `[SUCCESS] Encrypted ...`, the decrypted message, and
+`[PASS] Tampering detected`.
+
+**Build the report (requires a LaTeX distribution)**
+```bash
+cd docs && pdflatex Void_Cipher_Report.tex
+```
+
+## 📚 Further Reading
+- [`docs/Cryptanalysis_Notes.md`](docs/Cryptanalysis_Notes.md): why each version failed
+- [`docs/Void_Cipher_Report.tex`](docs/Void_Cipher_Report.tex): the formal write-up
+
+## 📄 License
+Released under the [MIT License](LICENSE).
