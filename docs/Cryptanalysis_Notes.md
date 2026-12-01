@@ -2,6 +2,8 @@
 
 This document outlines the cryptanalytic failures of the early Void Cipher iterations (v1.0 - v3.0) and the security audit fixes applied to the final v4.3 implementation.
 
+> Historical status: this document describes the custom v4.3 implementation, which wrote v5-format records. Current v6 encryption uses AES-256-GCM via platform providers; v5 records remain decryptable for compatibility. Neither this note nor the implementation is an independent security audit.
+
 ## 1. Failure of Information-Theoretic Security (ITS)
 **Iteration:** v1.0 & v2.0
 **Observation:** The initial design falsely claimed Perfect Secrecy. Shannon's theorem dictates \(H(K) \ge H(M)\). A 64-bit key is insufficient for messages > 8 bytes.

@@ -1,4 +1,6 @@
 #include <iostream>
+#include <algorithm>
+#include <array>
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -8,18 +10,30 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <climits>
 
 // ============================================================================
 // 1. OS-LEVEL SECURE RANDOMNESS (CSPRNG)
 // ============================================================================
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <bcrypt.h>
+#include <psapi.h>
+#if defined(_MSC_VER)
 #pragma comment(lib, "bcrypt.lib")
+#endif
 inline bool secure_random(uint8_t* buf, size_t len) {
     return BCryptGenRandom(NULL, buf, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
 }
 #else
+#include <openssl/err.h>
+#include <openssl/evp.h>
 #include <sys/random.h>
 inline bool secure_random(uint8_t* buf, size_t len) {
     size_t got = 0;
@@ -119,10 +133,19 @@ public:
         state[4] = 0x510e527f; state[5] = 0x9b05688c; state[6] = 0x1f83d9ab; state[7] = 0x5be0cd19;
     }
     void update(const uint8_t* data_in, size_t len) {
-        for (size_t i = 0; i < len; ++i) {
-            data[datalen] = data_in[i];
-            datalen++;
-            if (datalen == 64) { transform(); bitlen += 512; datalen = 0; }
+        while (len > 0) {
+            const size_t available = sizeof(data) - datalen;
+            const size_t chunk = std::min(available, len);
+            std::memcpy(data + datalen, data_in, chunk);
+            datalen += static_cast<uint32_t>(chunk);
+            data_in += chunk;
+            len -= chunk;
+
+            if (datalen == sizeof(data)) {
+                transform();
+                bitlen += 512;
+                datalen = 0;
+            }
         }
     }
     void final(uint8_t* hash) {
@@ -151,71 +174,92 @@ public:
 };
 
 // ============================================================================
-// 4. OPTIMIZED HMAC-SHA256 CONTEXT (3x Faster)
+// 4. HMAC-SHA256 CONTEXT
 // ============================================================================
 class HmacSha256Ctx {
 private:
     SHA256 inner;
-    uint8_t opad[64];
+    SHA256 outer;
+
+    void finalize_inner(SHA256& current_inner, uint8_t* output) const {
+        uint8_t inner_hash[32];
+        current_inner.final(inner_hash);
+
+        SHA256 current_outer = outer;
+        current_outer.update(inner_hash, sizeof(inner_hash));
+        current_outer.final(output);
+        secure_clear(inner_hash, sizeof(inner_hash));
+    }
 
 public:
     HmacSha256Ctx(const std::vector<uint8_t>& key) {
         uint8_t k[64] = {0};
+        uint8_t ipad[64];
+        uint8_t opad[64];
         if (key.size() > 64) {
             SHA256 s; s.update(key.data(), key.size()); s.final(k);
         } else if (!key.empty()) {
             memcpy(k, key.data(), key.size());
         }
 
-        uint8_t ipad[64];
         for (int i = 0; i < 64; ++i) {
             ipad[i] = 0x36 ^ k[i];
             opad[i] = 0x5c ^ k[i];
         }
         
         inner.update(ipad, 64);
+        outer.update(opad, 64);
         secure_clear(k, sizeof(k));
         secure_clear(ipad, sizeof(ipad));
-    }
-
-    ~HmacSha256Ctx() {
         secure_clear(opad, sizeof(opad));
     }
 
-    void reset() {
-        SHA256 initial_inner = inner;
-        this->inner = initial_inner;
+    void update(const uint8_t* data, size_t length) {
+        inner.update(data, length);
     }
 
-    std::vector<uint8_t> finalize(const std::vector<uint8_t>& data) {
+    void finalize(uint8_t* output) const {
         SHA256 current_inner = inner;
-        current_inner.update(data.data(), data.size());
-        uint8_t inner_hash[32]; current_inner.final(inner_hash);
+        finalize_inner(current_inner, output);
+    }
 
-        SHA256 outer;
-        outer.update(opad, 64);
-        outer.update(inner_hash, 32);
-        std::vector<uint8_t> result(32); outer.final(result.data());
+    void finalize(const uint8_t* data, size_t length, uint8_t* output) const {
+        SHA256 current_inner = inner;
+        current_inner.update(data, length);
+        finalize_inner(current_inner, output);
+    }
+
+    std::vector<uint8_t> finalize(const std::vector<uint8_t>& data) const {
+        std::vector<uint8_t> result(32);
+        finalize(data.data(), data.size(), result.data());
         return result;
     }
 };
 
 // ============================================================================
-// 5. VOID CIPHER v4.3 (Hardened Educational AEAD)
+// 5. VOID CIPHER v6 (AES-256-GCM with v5 decryption compatibility)
 // ============================================================================
-bool constant_time_compare(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
-    if (a.size() != b.size()) return false;
+bool constant_time_compare(const uint8_t* a, const uint8_t* b, size_t length) {
     uint8_t diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) diff |= a[i] ^ b[i];
+    for (size_t i = 0; i < length; ++i) diff |= a[i] ^ b[i];
     std::atomic_signal_fence(std::memory_order_seq_cst);
     return diff == 0;
 }
 
-class VoidCipherV43 {
+std::vector<uint8_t> standard_aead_encrypt(
+    const std::vector<uint8_t>& plaintext,
+    const std::vector<uint8_t>& master_key,
+    const std::vector<uint8_t>& aad);
+std::vector<uint8_t> standard_aead_decrypt(
+    const std::vector<uint8_t>& encrypted_data,
+    const std::vector<uint8_t>& master_key,
+    const std::vector<uint8_t>& aad);
+
+class VoidCipher {
 public:
-    static void append_u64_be(std::vector<uint8_t>& out, uint64_t value) {
+    static void store_u64_be(uint8_t out[8], uint64_t value) {
         for (int b = 7; b >= 0; --b) {
-            out.push_back(static_cast<uint8_t>((value >> (b * 8)) & 0xff));
+            out[7 - b] = static_cast<uint8_t>((value >> (b * 8)) & 0xff);
         }
     }
 
@@ -224,11 +268,34 @@ public:
         const std::vector<uint8_t>& masterKey,
         const std::vector<uint8_t>& aad = {}) 
     {
+        if (masterKey.size() != 32)
+            throw std::runtime_error("AES-256-GCM requires a 32-byte key.");
+        return standard_aead_encrypt(plaintext, masterKey, aad);
+    }
+
+    static std::vector<uint8_t> decrypt(
+        const std::vector<uint8_t>& encrypted_data,
+        const std::vector<uint8_t>& masterKey,
+        const std::vector<uint8_t>& aad = {})
+    {
+        if (encrypted_data.empty()) throw std::runtime_error("Data too short.");
+        if (encrypted_data[0] == 0x06)
+            return standard_aead_decrypt(encrypted_data, masterKey, aad);
+        if (encrypted_data[0] == 0x05)
+            return decrypt_legacy(encrypted_data, masterKey, aad);
+        throw std::runtime_error("Unsupported version.");
+    }
+
+    static std::vector<uint8_t> encrypt_legacy(
+        const std::vector<uint8_t>& plaintext,
+        const std::vector<uint8_t>& masterKey,
+        const std::vector<uint8_t>& aad = {})
+    {
         if (masterKey.size() < 32) throw std::runtime_error("Key must be >= 32 bytes.");
         if (plaintext.size() > (1ULL << 36)) throw std::runtime_error("Message > 64 GiB not supported.");
 
-        std::vector<uint8_t> nonce(16);
-        if (!secure_random(nonce.data(), 16)) throw std::runtime_error("CSPRNG failed.");
+        std::array<uint8_t, 16> nonce{};
+        if (!secure_random(nonce.data(), nonce.size())) throw std::runtime_error("CSPRNG failed.");
 
         std::vector<uint8_t> info_enc = {'e', 'n', 'c'};
         std::vector<uint8_t> info_mac = {'m', 'a', 'c'};
@@ -241,44 +308,47 @@ public:
 
         HmacSha256Ctx enc_ctx(K_enc);
 
-        std::vector<uint8_t> ciphertext(plaintext.size());
+        std::vector<uint8_t> final_output(plaintext.size() + 49);
+        final_output[0] = 0x05;
+        std::memcpy(final_output.data() + 1, nonce.data(), nonce.size());
+        uint8_t* ciphertext = final_output.data() + 17;
         for (size_t i = 0; i < plaintext.size(); i += 32) {
-            enc_ctx.reset();
-            std::vector<uint8_t> counter_msg = nonce;
+            uint8_t counter_msg[24];
+            std::memcpy(counter_msg, nonce.data(), nonce.size());
             uint64_t counter = i / 32;
-            for (int b = 7; b >= 0; --b) counter_msg.push_back((counter >> (b * 8)) & 0xff);
-            
-            std::vector<uint8_t> keystream = enc_ctx.finalize(counter_msg);
+            for (int b = 7; b >= 0; --b)
+                counter_msg[16 + (7 - b)] = static_cast<uint8_t>((counter >> (b * 8)) & 0xff);
+
+            uint8_t keystream[32];
+            enc_ctx.finalize(counter_msg, sizeof(counter_msg), keystream);
             for (size_t j = 0; j < 32 && i + j < plaintext.size(); ++j) {
                 ciphertext[i + j] = plaintext[i + j] ^ keystream[j];
             }
-            secure_clear(keystream);
+            secure_clear(counter_msg, sizeof(counter_msg));
+            secure_clear(keystream, sizeof(keystream));
         }
 
-        std::vector<uint8_t> mac_data;
-        mac_data.insert(mac_data.end(), aad.begin(), aad.end());
-        append_u64_be(mac_data, static_cast<uint64_t>(aad.size()));
-        mac_data.insert(mac_data.end(), nonce.begin(), nonce.end());
-        mac_data.insert(mac_data.end(), ciphertext.begin(), ciphertext.end());
-        append_u64_be(mac_data, static_cast<uint64_t>(ciphertext.size()));
-        
-        std::vector<uint8_t> mac = HmacSha256Ctx(K_mac).finalize(mac_data);
-
-        std::vector<uint8_t> final_output;
-        final_output.push_back(0x05); 
-        final_output.insert(final_output.end(), nonce.begin(), nonce.end());
-        final_output.insert(final_output.end(), ciphertext.begin(), ciphertext.end());
-        final_output.insert(final_output.end(), mac.begin(), mac.end());
+        uint8_t aad_length[8];
+        uint8_t ciphertext_length[8];
+        store_u64_be(aad_length, static_cast<uint64_t>(aad.size()));
+        store_u64_be(ciphertext_length, static_cast<uint64_t>(plaintext.size()));
+        HmacSha256Ctx mac_ctx(K_mac);
+        mac_ctx.update(aad.data(), aad.size());
+        mac_ctx.update(aad_length, sizeof(aad_length));
+        mac_ctx.update(nonce.data(), nonce.size());
+        mac_ctx.update(ciphertext, plaintext.size());
+        mac_ctx.update(ciphertext_length, sizeof(ciphertext_length));
+        mac_ctx.finalize(final_output.data() + 17 + plaintext.size());
 
         secure_clear(K_enc);
         secure_clear(K_mac);
-        secure_clear(mac);
-        secure_clear(ciphertext);
+        secure_clear(aad_length, sizeof(aad_length));
+        secure_clear(ciphertext_length, sizeof(ciphertext_length));
         
         return final_output;
     }
 
-    static std::vector<uint8_t> decrypt(
+    static std::vector<uint8_t> decrypt_legacy(
         const std::vector<uint8_t>& encrypted_data, 
         const std::vector<uint8_t>& masterKey,
         const std::vector<uint8_t>& aad = {}) 
@@ -287,65 +357,737 @@ public:
         if (encrypted_data.size() < 49) throw std::runtime_error("Data too short.");
         if (encrypted_data[0] != 0x05) throw std::runtime_error("Unsupported version.");
 
-        std::vector<uint8_t> nonce(encrypted_data.begin() + 1, encrypted_data.begin() + 17);
-        std::vector<uint8_t> ciphertext(encrypted_data.begin() + 17, encrypted_data.end() - 32);
-        std::vector<uint8_t> mac(encrypted_data.end() - 32, encrypted_data.end());
+        constexpr size_t nonce_size = 16;
+        constexpr size_t tag_size = 32;
+        const size_t ciphertext_size = encrypted_data.size() - 1 - nonce_size - tag_size;
+        const uint8_t* nonce = encrypted_data.data() + 1;
+        const uint8_t* ciphertext = encrypted_data.data() + 1 + nonce_size;
+        const uint8_t* received_mac = ciphertext + ciphertext_size;
 
-        std::vector<uint8_t> info_enc = {'e', 'n', 'c'};
-        std::vector<uint8_t> info_mac = {'m', 'a', 'c'};
-        
-        std::vector<uint8_t> enc_input = info_enc; enc_input.insert(enc_input.end(), nonce.begin(), nonce.end());
-        std::vector<uint8_t> mac_input = info_mac; mac_input.insert(mac_input.end(), nonce.begin(), nonce.end());
+        std::array<uint8_t, 19> enc_input{};
+        std::array<uint8_t, 19> mac_input{};
+        std::memcpy(enc_input.data(), "enc", 3);
+        std::memcpy(mac_input.data(), "mac", 3);
+        std::memcpy(enc_input.data() + 3, nonce, nonce_size);
+        std::memcpy(mac_input.data() + 3, nonce, nonce_size);
 
-        std::vector<uint8_t> K_enc = HmacSha256Ctx(masterKey).finalize(enc_input);
-        std::vector<uint8_t> K_mac = HmacSha256Ctx(masterKey).finalize(mac_input);
+        std::vector<uint8_t> K_enc(32);
+        std::vector<uint8_t> K_mac(32);
+        HmacSha256Ctx(masterKey).finalize(enc_input.data(), enc_input.size(), K_enc.data());
+        HmacSha256Ctx(masterKey).finalize(mac_input.data(), mac_input.size(), K_mac.data());
+        secure_clear(enc_input.data(), enc_input.size());
+        secure_clear(mac_input.data(), mac_input.size());
 
-        std::vector<uint8_t> mac_data;
-        mac_data.insert(mac_data.end(), aad.begin(), aad.end());
-        append_u64_be(mac_data, static_cast<uint64_t>(aad.size()));
-        mac_data.insert(mac_data.end(), nonce.begin(), nonce.end());
-        mac_data.insert(mac_data.end(), ciphertext.begin(), ciphertext.end());
-        append_u64_be(mac_data, static_cast<uint64_t>(ciphertext.size()));
-        
-        std::vector<uint8_t> expected_mac = HmacSha256Ctx(K_mac).finalize(mac_data);
+        uint8_t aad_length[8];
+        uint8_t ciphertext_length[8];
+        uint8_t expected_mac[32];
+        store_u64_be(aad_length, static_cast<uint64_t>(aad.size()));
+        store_u64_be(ciphertext_length, static_cast<uint64_t>(ciphertext_size));
+        HmacSha256Ctx mac_ctx(K_mac);
+        mac_ctx.update(aad.data(), aad.size());
+        mac_ctx.update(aad_length, sizeof(aad_length));
+        mac_ctx.update(nonce, nonce_size);
+        mac_ctx.update(ciphertext, ciphertext_size);
+        mac_ctx.update(ciphertext_length, sizeof(ciphertext_length));
+        mac_ctx.finalize(expected_mac);
 
-        if (!constant_time_compare(mac, expected_mac)) {
+        if (!constant_time_compare(received_mac, expected_mac, sizeof(expected_mac))) {
             secure_clear(K_enc);
             secure_clear(K_mac);
-            secure_clear(expected_mac);
-            secure_clear(mac);
+            secure_clear(expected_mac, sizeof(expected_mac));
+            secure_clear(aad_length, sizeof(aad_length));
+            secure_clear(ciphertext_length, sizeof(ciphertext_length));
             throw std::runtime_error("INTEGRITY FAILURE.");
         }
 
         HmacSha256Ctx enc_ctx(K_enc);
-        std::vector<uint8_t> plaintext(ciphertext.size());
-        for (size_t i = 0; i < ciphertext.size(); i += 32) {
-            enc_ctx.reset();
-            std::vector<uint8_t> counter_msg = nonce;
+        std::vector<uint8_t> plaintext(ciphertext_size);
+        for (size_t i = 0; i < ciphertext_size; i += 32) {
+            uint8_t counter_msg[24];
+            std::memcpy(counter_msg, nonce, nonce_size);
             uint64_t counter = i / 32;
-            for (int b = 7; b >= 0; --b) counter_msg.push_back((counter >> (b * 8)) & 0xff);
-            
-            std::vector<uint8_t> keystream = enc_ctx.finalize(counter_msg);
-            for (size_t j = 0; j < 32 && i + j < ciphertext.size(); ++j) {
+            for (int b = 7; b >= 0; --b)
+                counter_msg[16 + (7 - b)] = static_cast<uint8_t>((counter >> (b * 8)) & 0xff);
+
+            uint8_t keystream[32];
+            enc_ctx.finalize(counter_msg, sizeof(counter_msg), keystream);
+            for (size_t j = 0; j < 32 && i + j < ciphertext_size; ++j) {
                 plaintext[i + j] = ciphertext[i + j] ^ keystream[j];
             }
-            secure_clear(keystream);
+            secure_clear(counter_msg, sizeof(counter_msg));
+            secure_clear(keystream, sizeof(keystream));
         }
 
         secure_clear(K_enc);
         secure_clear(K_mac);
-        secure_clear(expected_mac);
-        secure_clear(mac);
+        secure_clear(expected_mac, sizeof(expected_mac));
+        secure_clear(aad_length, sizeof(aad_length));
+        secure_clear(ciphertext_length, sizeof(ciphertext_length));
 
         return plaintext;
     }
 };
+
+#if defined(_WIN32)
+void check_ntstatus(NTSTATUS status, const char* operation) {
+    if (status < 0) {
+        std::ostringstream message;
+        message << operation << " failed (NTSTATUS 0x" << std::hex
+                << static_cast<unsigned long>(status) << ").";
+        throw std::runtime_error(message.str());
+    }
+}
+
+class CngAead {
+private:
+    BCRYPT_ALG_HANDLE algorithm_ = nullptr;
+    BCRYPT_KEY_HANDLE key_ = nullptr;
+    std::vector<uint8_t> key_object_;
+
+    void cleanup() {
+        if (key_) {
+            BCryptDestroyKey(key_);
+            key_ = nullptr;
+        }
+        if (algorithm_) {
+            BCryptCloseAlgorithmProvider(algorithm_, 0);
+            algorithm_ = nullptr;
+        }
+        secure_clear(key_object_);
+    }
+
+public:
+    CngAead(const wchar_t* algorithm_name, bool use_gcm, const std::vector<uint8_t>& key) {
+        try {
+            if (key.size() != 32)
+                throw std::runtime_error("CNG authenticated encryption requires a 256-bit key.");
+            check_ntstatus(BCryptOpenAlgorithmProvider(&algorithm_, algorithm_name, nullptr, 0),
+                           "BCryptOpenAlgorithmProvider");
+            if (use_gcm) {
+                check_ntstatus(BCryptSetProperty(
+                    algorithm_, BCRYPT_CHAINING_MODE,
+                    reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
+                    static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_GCM)), 0),
+                    "BCryptSetProperty(BCRYPT_CHAIN_MODE_GCM)");
+            }
+
+            ULONG object_length = 0;
+            ULONG result_length = 0;
+            check_ntstatus(BCryptGetProperty(
+                algorithm_, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&object_length),
+                sizeof(object_length), &result_length, 0),
+                "BCryptGetProperty(BCRYPT_OBJECT_LENGTH)");
+            if (object_length == 0) throw std::runtime_error("CNG returned an empty key-object size.");
+            key_object_.resize(object_length);
+
+            check_ntstatus(BCryptGenerateSymmetricKey(
+                algorithm_, &key_, key_object_.data(), object_length,
+                const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0),
+                "BCryptGenerateSymmetricKey");
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+    }
+
+    CngAead(const CngAead&) = delete;
+    CngAead& operator=(const CngAead&) = delete;
+
+    ~CngAead() {
+        cleanup();
+    }
+
+    std::vector<uint8_t> encrypt(
+        const std::vector<uint8_t>& plaintext,
+        const std::vector<uint8_t>& aad) const
+    {
+        std::array<uint8_t, 12> nonce{};
+        if (!secure_random(nonce.data(), nonce.size()))
+            throw std::runtime_error("CSPRNG failed while generating a 96-bit nonce.");
+        return encrypt_with_nonce(plaintext, aad, nonce.data());
+    }
+
+    std::vector<uint8_t> encrypt_with_nonce(
+        const std::vector<uint8_t>& plaintext,
+        const std::vector<uint8_t>& aad,
+        const uint8_t* nonce) const
+    {
+        if (plaintext.size() > std::numeric_limits<ULONG>::max() ||
+            aad.size() > std::numeric_limits<ULONG>::max())
+            throw std::runtime_error("CNG AEAD input exceeds ULONG_MAX.");
+
+        std::vector<uint8_t> ciphertext(plaintext.size());
+        std::array<uint8_t, 16> tag{};
+        uint8_t empty_buffer = 0;
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth_info;
+        BCRYPT_INIT_AUTH_MODE_INFO(auth_info);
+        auth_info.pbNonce = const_cast<PUCHAR>(nonce);
+        auth_info.cbNonce = 12;
+        auth_info.pbAuthData = aad.empty() ? nullptr : const_cast<PUCHAR>(aad.data());
+        auth_info.cbAuthData = static_cast<ULONG>(aad.size());
+        auth_info.pbTag = tag.data();
+        auth_info.cbTag = static_cast<ULONG>(tag.size());
+
+        ULONG written = 0;
+        check_ntstatus(BCryptEncrypt(
+            key_, plaintext.empty() ? &empty_buffer : const_cast<PUCHAR>(plaintext.data()),
+            static_cast<ULONG>(plaintext.size()), &auth_info, nullptr, 0,
+            ciphertext.empty() ? &empty_buffer : ciphertext.data(),
+            static_cast<ULONG>(ciphertext.size()), &written, 0), "BCryptEncrypt(AES-GCM)");
+        if (written != plaintext.size())
+            throw std::runtime_error("CNG encrypted output length mismatch.");
+
+        std::vector<uint8_t> output;
+        output.reserve(12 + ciphertext.size() + tag.size());
+        output.insert(output.end(), nonce, nonce + 12);
+        output.insert(output.end(), ciphertext.begin(), ciphertext.end());
+        output.insert(output.end(), tag.begin(), tag.end());
+        return output;
+    }
+
+    std::vector<uint8_t> decrypt(
+        const std::vector<uint8_t>& encrypted_data,
+        const std::vector<uint8_t>& aad) const
+    {
+        return decrypt(encrypted_data.data(), encrypted_data.size(), aad);
+    }
+
+    std::vector<uint8_t> decrypt(
+        const uint8_t* encrypted_data,
+        size_t encrypted_size,
+        const std::vector<uint8_t>& aad) const
+    {
+        constexpr size_t nonce_size = 12;
+        constexpr size_t tag_size = 16;
+        if (encrypted_size < nonce_size + tag_size)
+            throw std::runtime_error("AES-GCM ciphertext is too short.");
+        if (aad.size() > std::numeric_limits<ULONG>::max())
+            throw std::runtime_error("AES-GCM AAD exceeds ULONG_MAX.");
+
+        const size_t ciphertext_size = encrypted_size - nonce_size - tag_size;
+        if (ciphertext_size > std::numeric_limits<ULONG>::max())
+            throw std::runtime_error("AES-GCM ciphertext exceeds ULONG_MAX.");
+
+        std::vector<uint8_t> plaintext(ciphertext_size);
+        uint8_t empty_buffer = 0;
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth_info;
+        BCRYPT_INIT_AUTH_MODE_INFO(auth_info);
+        auth_info.pbNonce = const_cast<PUCHAR>(encrypted_data);
+        auth_info.cbNonce = static_cast<ULONG>(nonce_size);
+        auth_info.pbAuthData = aad.empty() ? nullptr : const_cast<PUCHAR>(aad.data());
+        auth_info.cbAuthData = static_cast<ULONG>(aad.size());
+        auth_info.pbTag = const_cast<PUCHAR>(encrypted_data + nonce_size + ciphertext_size);
+        auth_info.cbTag = static_cast<ULONG>(tag_size);
+
+        ULONG written = 0;
+        const NTSTATUS status = BCryptDecrypt(
+            key_, const_cast<PUCHAR>(encrypted_data + nonce_size),
+            static_cast<ULONG>(ciphertext_size), &auth_info, nullptr, 0,
+            plaintext.empty() ? &empty_buffer : plaintext.data(),
+            static_cast<ULONG>(plaintext.size()), &written, 0);
+        if (status < 0) secure_clear(plaintext);
+        check_ntstatus(status, "BCryptDecrypt(AES-GCM)");
+        if (written != plaintext.size()) {
+            secure_clear(plaintext);
+            throw std::runtime_error("CNG decrypted output length mismatch.");
+        }
+        return plaintext;
+    }
+};
+
+#else
+[[noreturn]] void throw_openssl_error(const char* operation)
+{
+    const unsigned long error_code = ERR_get_error();
+    char details[256] = {};
+    if (error_code != 0)
+        ERR_error_string_n(error_code, details, sizeof(details));
+    std::ostringstream message;
+    message << operation << " failed";
+    if (error_code != 0) message << ": " << details;
+    throw std::runtime_error(message.str());
+}
+
+void openssl_check(int result, const char* operation)
+{
+    if (result != 1) throw_openssl_error(operation);
+}
+
+void openssl_update_aad(
+    EVP_CIPHER_CTX* context,
+    const std::vector<uint8_t>& aad,
+    bool encrypt)
+{
+    size_t offset = 0;
+    while (offset < aad.size()) {
+        const int chunk = static_cast<int>(std::min(
+            aad.size() - offset, static_cast<size_t>(INT_MAX)));
+        int written = 0;
+        const int result = encrypt
+            ? EVP_EncryptUpdate(context, nullptr, &written, aad.data() + offset, chunk)
+            : EVP_DecryptUpdate(context, nullptr, &written, aad.data() + offset, chunk);
+        openssl_check(result, "AES-GCM AAD processing");
+        offset += static_cast<size_t>(chunk);
+    }
+}
+
+std::vector<uint8_t> openssl_aes_gcm_encrypt_raw(
+    const std::vector<uint8_t>& plaintext,
+    const std::vector<uint8_t>& key,
+    const std::vector<uint8_t>& aad,
+    const uint8_t* fixed_nonce)
+{
+    if (key.size() != 32) throw std::runtime_error("AES-256-GCM requires a 32-byte key.");
+    if (plaintext.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - 16)
+        throw std::runtime_error("AES-GCM plaintext exceeds the supported record size.");
+    ERR_clear_error();
+
+    std::array<uint8_t, 12> nonce{};
+    if (fixed_nonce) {
+        std::memcpy(nonce.data(), fixed_nonce, nonce.size());
+    } else if (!secure_random(nonce.data(), nonce.size())) {
+        throw std::runtime_error("CSPRNG failed while generating an AES-GCM nonce.");
+    }
+
+    struct ContextDeleter {
+        void operator()(EVP_CIPHER_CTX* context) const { EVP_CIPHER_CTX_free(context); }
+    };
+    std::unique_ptr<EVP_CIPHER_CTX, ContextDeleter> context(EVP_CIPHER_CTX_new());
+    if (!context) throw_openssl_error("EVP_CIPHER_CTX_new");
+    openssl_check(EVP_EncryptInit_ex(context.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr),
+                  "EVP_EncryptInit_ex");
+    openssl_check(EVP_CIPHER_CTX_ctrl(
+                      context.get(), EVP_CTRL_GCM_SET_IVLEN,
+                      static_cast<int>(nonce.size()), nullptr),
+                  "EVP_CTRL_GCM_SET_IVLEN");
+    openssl_check(EVP_EncryptInit_ex(
+                      context.get(), nullptr, nullptr, key.data(), nonce.data()),
+                  "EVP_EncryptInit_ex(key/nonce)");
+    openssl_update_aad(context.get(), aad, true);
+
+    std::vector<uint8_t> ciphertext(plaintext.size() + 16);
+    size_t output_size = 0;
+    size_t input_offset = 0;
+    while (input_offset < plaintext.size()) {
+        const int chunk = static_cast<int>(std::min(
+            plaintext.size() - input_offset, static_cast<size_t>(INT_MAX)));
+        int written = 0;
+        openssl_check(EVP_EncryptUpdate(
+                          context.get(), ciphertext.data() + output_size, &written,
+                          plaintext.data() + input_offset, chunk),
+                      "EVP_EncryptUpdate");
+        if (written < 0 || static_cast<size_t>(written) > ciphertext.size() - output_size)
+            throw std::runtime_error("OpenSSL returned an invalid AES-GCM output length.");
+        output_size += static_cast<size_t>(written);
+        input_offset += static_cast<size_t>(chunk);
+    }
+
+    int final_written = 0;
+    openssl_check(EVP_EncryptFinal_ex(
+                      context.get(), ciphertext.data() + output_size, &final_written),
+                  "EVP_EncryptFinal_ex");
+    if (final_written < 0 || static_cast<size_t>(final_written) > ciphertext.size() - output_size)
+        throw std::runtime_error("OpenSSL returned an invalid AES-GCM final length.");
+    output_size += static_cast<size_t>(final_written);
+    ciphertext.resize(output_size);
+
+    std::array<uint8_t, 16> tag{};
+    openssl_check(EVP_CIPHER_CTX_ctrl(
+                      context.get(), EVP_CTRL_GCM_GET_TAG,
+                      static_cast<int>(tag.size()), tag.data()),
+                  "EVP_CTRL_GCM_GET_TAG");
+    std::vector<uint8_t> output;
+    output.reserve(nonce.size() + ciphertext.size() + tag.size());
+    output.insert(output.end(), nonce.begin(), nonce.end());
+    output.insert(output.end(), ciphertext.begin(), ciphertext.end());
+    output.insert(output.end(), tag.begin(), tag.end());
+    secure_clear(ciphertext);
+    return output;
+}
+
+std::vector<uint8_t> openssl_aes_gcm_decrypt_raw(
+    const uint8_t* encrypted_data,
+    size_t encrypted_size,
+    const std::vector<uint8_t>& key,
+    const std::vector<uint8_t>& aad)
+{
+    constexpr size_t nonce_size = 12;
+    constexpr size_t tag_size = 16;
+    if (key.size() != 32) throw std::runtime_error("AES-256-GCM requires a 32-byte key.");
+    if (encrypted_size < nonce_size + tag_size)
+        throw std::runtime_error("AES-GCM ciphertext is too short.");
+    const size_t ciphertext_size = encrypted_size - nonce_size - tag_size;
+    if (ciphertext_size > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - 16)
+        throw std::runtime_error("AES-GCM ciphertext exceeds the supported record size.");
+    ERR_clear_error();
+
+    struct ContextDeleter {
+        void operator()(EVP_CIPHER_CTX* context) const { EVP_CIPHER_CTX_free(context); }
+    };
+    std::unique_ptr<EVP_CIPHER_CTX, ContextDeleter> context(EVP_CIPHER_CTX_new());
+    if (!context) throw_openssl_error("EVP_CIPHER_CTX_new");
+    openssl_check(EVP_DecryptInit_ex(context.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr),
+                  "EVP_DecryptInit_ex");
+    openssl_check(EVP_CIPHER_CTX_ctrl(
+                      context.get(), EVP_CTRL_GCM_SET_IVLEN,
+                      static_cast<int>(nonce_size), nullptr),
+                  "EVP_CTRL_GCM_SET_IVLEN");
+    openssl_check(EVP_DecryptInit_ex(
+                      context.get(), nullptr, nullptr, key.data(), encrypted_data),
+                  "EVP_DecryptInit_ex(key/nonce)");
+    openssl_update_aad(context.get(), aad, false);
+
+    std::vector<uint8_t> plaintext(ciphertext_size + 16);
+    try {
+        size_t output_size = 0;
+        size_t input_offset = 0;
+        while (input_offset < ciphertext_size) {
+            const int chunk = static_cast<int>(std::min(
+                ciphertext_size - input_offset, static_cast<size_t>(INT_MAX)));
+            int written = 0;
+            openssl_check(EVP_DecryptUpdate(
+                              context.get(), plaintext.data() + output_size, &written,
+                              encrypted_data + nonce_size + input_offset, chunk),
+                          "EVP_DecryptUpdate");
+            if (written < 0 || static_cast<size_t>(written) > plaintext.size() - output_size)
+                throw std::runtime_error("OpenSSL returned an invalid AES-GCM plaintext length.");
+            output_size += static_cast<size_t>(written);
+            input_offset += static_cast<size_t>(chunk);
+        }
+
+        openssl_check(EVP_CIPHER_CTX_ctrl(
+                          context.get(), EVP_CTRL_GCM_SET_TAG, static_cast<int>(tag_size),
+                          const_cast<uint8_t*>(encrypted_data + nonce_size + ciphertext_size)),
+                      "EVP_CTRL_GCM_SET_TAG");
+        int final_written = 0;
+        const int authenticated = EVP_DecryptFinal_ex(
+            context.get(), plaintext.data() + output_size, &final_written);
+        if (authenticated != 1) {
+            ERR_clear_error();
+            throw std::runtime_error("INTEGRITY FAILURE.");
+        }
+        if (final_written < 0 ||
+            static_cast<size_t>(final_written) > plaintext.size() - output_size)
+            throw std::runtime_error("OpenSSL returned an invalid AES-GCM final length.");
+        output_size += static_cast<size_t>(final_written);
+        plaintext.resize(output_size);
+    } catch (...) {
+        secure_clear(plaintext);
+        throw;
+    }
+    return plaintext;
+}
+#endif
+
+std::vector<uint8_t> aes_gcm_encrypt_raw(
+    const std::vector<uint8_t>& plaintext,
+    const std::vector<uint8_t>& key,
+    const std::vector<uint8_t>& aad,
+    const uint8_t* fixed_nonce)
+{
+#if defined(_WIN32)
+    CngAead aes(BCRYPT_AES_ALGORITHM, true, key);
+    if (fixed_nonce) return aes.encrypt_with_nonce(plaintext, aad, fixed_nonce);
+    return aes.encrypt(plaintext, aad);
+#else
+    return openssl_aes_gcm_encrypt_raw(plaintext, key, aad, fixed_nonce);
+#endif
+}
+
+std::vector<uint8_t> aes_gcm_decrypt_raw(
+    const uint8_t* encrypted_data,
+    size_t encrypted_size,
+    const std::vector<uint8_t>& key,
+    const std::vector<uint8_t>& aad)
+{
+#if defined(_WIN32)
+    CngAead aes(BCRYPT_AES_ALGORITHM, true, key);
+    return aes.decrypt(encrypted_data, encrypted_size, aad);
+#else
+    return openssl_aes_gcm_decrypt_raw(encrypted_data, encrypted_size, key, aad);
+#endif
+}
+
+std::vector<uint8_t> standard_aead_encrypt(
+    const std::vector<uint8_t>& plaintext,
+    const std::vector<uint8_t>& master_key,
+    const std::vector<uint8_t>& aad)
+{
+    constexpr size_t version_size = 1;
+    constexpr size_t nonce_size = 12;
+    constexpr size_t tag_size = 16;
+    constexpr size_t overhead = version_size + nonce_size + tag_size;
+    if (master_key.size() != 32) throw std::runtime_error("AES-256-GCM requires a 32-byte key.");
+    if (plaintext.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - overhead ||
+        aad.size() >= std::numeric_limits<uint32_t>::max())
+        throw std::runtime_error("AES-GCM input exceeds the supported record size.");
+
+    std::vector<uint8_t> authenticated_aad;
+    authenticated_aad.reserve(aad.size() + 1);
+    authenticated_aad.push_back(0x06);
+    authenticated_aad.insert(authenticated_aad.end(), aad.begin(), aad.end());
+    std::vector<uint8_t> raw =
+        aes_gcm_encrypt_raw(plaintext, master_key, authenticated_aad, nullptr);
+    std::vector<uint8_t> output;
+    output.reserve(raw.size() + 1);
+    output.push_back(0x06);
+    output.insert(output.end(), raw.begin(), raw.end());
+    secure_clear(raw);
+    return output;
+}
+
+std::vector<uint8_t> standard_aead_decrypt(
+    const std::vector<uint8_t>& encrypted_data,
+    const std::vector<uint8_t>& master_key,
+    const std::vector<uint8_t>& aad)
+{
+    constexpr size_t overhead = 1 + 12 + 16;
+    if (master_key.size() != 32) throw std::runtime_error("AES-256-GCM requires a 32-byte key.");
+    if (encrypted_data.size() < overhead || encrypted_data[0] != 0x06)
+        throw std::runtime_error("Invalid AES-GCM record.");
+    if (aad.size() >= std::numeric_limits<uint32_t>::max())
+        throw std::runtime_error("AES-GCM AAD exceeds the supported record size.");
+    std::vector<uint8_t> authenticated_aad;
+    authenticated_aad.reserve(aad.size() + 1);
+    authenticated_aad.push_back(encrypted_data[0]);
+    authenticated_aad.insert(authenticated_aad.end(), aad.begin(), aad.end());
+    return aes_gcm_decrypt_raw(
+        encrypted_data.data() + 1, encrypted_data.size() - 1, master_key, authenticated_aad);
+}
+
+void run_aes_gcm_known_answer_test()
+{
+    const std::vector<uint8_t> key(32, 0);
+    const std::vector<uint8_t> empty;
+    const std::array<uint8_t, 12> nonce{};
+    const std::array<uint8_t, 16> expected_empty_tag = {
+        0x53, 0x0f, 0x8a, 0xfb, 0xc7, 0x45, 0x36, 0xb9,
+        0xa9, 0x63, 0xb4, 0xf1, 0xc4, 0xcb, 0x73, 0x8b
+    };
+    std::vector<uint8_t> empty_encrypted =
+        aes_gcm_encrypt_raw(empty, key, empty, nonce.data());
+    if (empty_encrypted.size() != 28 ||
+        !constant_time_compare(
+            empty_encrypted.data() + 12, expected_empty_tag.data(), expected_empty_tag.size()))
+        throw std::runtime_error("AES-256-GCM known-answer test failed.");
+    if (!aes_gcm_decrypt_raw(empty_encrypted.data(), empty_encrypted.size(), key, empty).empty())
+        throw std::runtime_error("AES-256-GCM empty-message test failed.");
+
+    const std::vector<uint8_t> plaintext(16, 0);
+    const std::array<uint8_t, 16> expected_ciphertext = {
+        0xce, 0xa7, 0x40, 0x3d, 0x4d, 0x60, 0x6b, 0x6e,
+        0x07, 0x4e, 0xc5, 0xd3, 0xba, 0xf3, 0x9d, 0x18
+    };
+    const std::array<uint8_t, 16> expected_tag = {
+        0xd0, 0xd1, 0xc8, 0xa7, 0x99, 0x99, 0x6b, 0xf0,
+        0x26, 0x5b, 0x98, 0xb5, 0xd4, 0x8a, 0xb9, 0x19
+    };
+    std::vector<uint8_t> encrypted =
+        aes_gcm_encrypt_raw(plaintext, key, empty, nonce.data());
+    if (encrypted.size() != 44 ||
+        std::memcmp(encrypted.data() + 12, expected_ciphertext.data(), expected_ciphertext.size()) != 0 ||
+        !constant_time_compare(encrypted.data() + 28, expected_tag.data(), expected_tag.size()))
+        throw std::runtime_error("AES-256-GCM non-empty known-answer test failed.");
+    if (aes_gcm_decrypt_raw(encrypted.data(), encrypted.size(), key, empty) != plaintext)
+        throw std::runtime_error("AES-256-GCM known-answer decryption failed.");
+
+    encrypted.back() ^= 1;
+    bool tampering_rejected = false;
+    try {
+        aes_gcm_decrypt_raw(encrypted.data(), encrypted.size(), key, empty);
+    } catch (const std::runtime_error&) {
+        tampering_rejected = true;
+    }
+    if (!tampering_rejected)
+        throw std::runtime_error("AES-256-GCM accepted a modified authentication tag.");
+    secure_clear(encrypted);
+    secure_clear(empty_encrypted);
+}
+
+#if defined(_WIN32)
+struct BenchmarkCase {
+    size_t message_size;
+    size_t iterations_per_sample;
+};
+
+template <typename Encrypt, typename Decrypt>
+void benchmark_case(
+    const std::string& name,
+    const BenchmarkCase& test,
+    SIZE_T baseline_peak_working_set,
+    const Encrypt& encrypt,
+    const Decrypt& decrypt)
+{
+    constexpr size_t sample_count = 3;
+    std::vector<uint8_t> plaintext(test.message_size, 0xa5);
+    std::vector<uint8_t> output = encrypt(plaintext);
+    std::vector<uint8_t> recovered = decrypt(output);
+    if (recovered != plaintext) throw std::runtime_error(name + " round-trip check failed.");
+    secure_clear(recovered);
+
+    std::array<double, sample_count> throughput_samples{};
+    for (size_t sample = 0; sample < sample_count; ++sample) {
+        const auto start = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < test.iterations_per_sample; ++i) {
+            output = encrypt(plaintext);
+        }
+        const double seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - start).count();
+        throughput_samples[sample] =
+            (static_cast<double>(test.message_size) * test.iterations_per_sample) /
+            seconds / (1024.0 * 1024.0);
+    }
+
+    std::vector<uint8_t> recovered_after_benchmark = decrypt(output);
+    if (recovered_after_benchmark != plaintext)
+        throw std::runtime_error(name + " benchmark output failed authentication.");
+
+    PROCESS_MEMORY_COUNTERS memory_counters{};
+    memory_counters.cb = sizeof(memory_counters);
+    if (!GetProcessMemoryInfo(
+            GetCurrentProcess(), &memory_counters, sizeof(memory_counters)))
+        throw std::runtime_error("GetProcessMemoryInfo failed during benchmark.");
+    const SIZE_T peak_working_set_delta =
+        memory_counters.PeakWorkingSetSize > baseline_peak_working_set
+            ? memory_counters.PeakWorkingSetSize - baseline_peak_working_set
+            : 0;
+
+    std::sort(throughput_samples.begin(), throughput_samples.end());
+    std::cout << std::left << std::setw(27) << name
+              << std::right << std::setw(10) << test.message_size
+              << std::setw(12) << test.iterations_per_sample
+              << std::setw(14) << std::fixed << std::setprecision(2) << throughput_samples[1]
+              << std::setw(14) << output.size()
+              << std::setw(18) << (peak_working_set_delta / 1024) << "\n";
+
+    secure_clear(plaintext);
+    secure_clear(output);
+    secure_clear(recovered_after_benchmark);
+}
+
+SIZE_T get_peak_working_set()
+{
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof(counters);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        throw std::runtime_error("GetProcessMemoryInfo failed.");
+    return counters.PeakWorkingSetSize;
+}
+
+void run_benchmark_worker(unsigned algorithm_id, size_t message_size, size_t iterations)
+{
+    std::vector<uint8_t> master_key(32);
+    if (!secure_random(master_key.data(), master_key.size()))
+        throw std::runtime_error("CSPRNG failed while generating a benchmark key.");
+    const std::vector<uint8_t> aad = {'V', 'O', 'I', 'D', '_', 'B', 'E', 'N', 'C', 'H'};
+    const BenchmarkCase test{message_size, iterations};
+
+    if (algorithm_id == 0) {
+        const SIZE_T baseline = get_peak_working_set();
+        benchmark_case(
+            "Void Cipher v5 (legacy)", test, baseline,
+            [&](const std::vector<uint8_t>& plaintext) {
+                return VoidCipher::encrypt_legacy(plaintext, master_key, aad);
+            },
+            [&](const std::vector<uint8_t>& ciphertext) {
+                return VoidCipher::decrypt(ciphertext, master_key, aad);
+            });
+    } else if (algorithm_id == 1) {
+        CngAead aes_gcm(BCRYPT_AES_ALGORITHM, true, master_key);
+        const SIZE_T baseline = get_peak_working_set();
+        benchmark_case(
+            "AES-256-GCM (CNG)", test, baseline,
+            [&](const std::vector<uint8_t>& plaintext) {
+                return aes_gcm.encrypt(plaintext, aad);
+            },
+            [&](const std::vector<uint8_t>& ciphertext) {
+                return aes_gcm.decrypt(ciphertext, aad);
+            });
+    } else if (algorithm_id == 2) {
+        CngAead chacha20_poly1305(L"CHACHA20_POLY1305", false, master_key);
+        const SIZE_T baseline = get_peak_working_set();
+        benchmark_case(
+            "ChaCha20-Poly1305 (CNG)", test, baseline,
+            [&](const std::vector<uint8_t>& plaintext) {
+                return chacha20_poly1305.encrypt(plaintext, aad);
+            },
+            [&](const std::vector<uint8_t>& ciphertext) {
+                return chacha20_poly1305.decrypt(ciphertext, aad);
+            });
+    } else {
+        throw std::runtime_error("Unknown benchmark algorithm.");
+    }
+
+    secure_clear(master_key);
+}
+
+void run_benchmark_process(unsigned algorithm_id, const BenchmarkCase& test)
+{
+    wchar_t executable_path[MAX_PATH] = {};
+    const DWORD path_length = GetModuleFileNameW(nullptr, executable_path, MAX_PATH);
+    if (path_length == 0 || path_length >= MAX_PATH)
+        throw std::runtime_error("Could not resolve the benchmark executable path.");
+
+    std::wostringstream command_line;
+    command_line << L'"' << executable_path << L"\" --benchmark-worker "
+                 << algorithm_id << L' ' << test.message_size << L' '
+                 << test.iterations_per_sample;
+    std::wstring command = command_line.str();
+    std::vector<wchar_t> mutable_command(command.begin(), command.end());
+    mutable_command.push_back(L'\0');
+
+    STARTUPINFOW startup_info{};
+    startup_info.cb = sizeof(startup_info);
+    PROCESS_INFORMATION process_info{};
+    if (!CreateProcessW(
+            executable_path, mutable_command.data(), nullptr, nullptr, FALSE, 0,
+            nullptr, nullptr, &startup_info, &process_info))
+        throw std::runtime_error("Could not start an isolated benchmark worker.");
+
+    const DWORD wait_result = WaitForSingleObject(process_info.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    const BOOL got_exit_code = GetExitCodeProcess(process_info.hProcess, &exit_code);
+    CloseHandle(process_info.hThread);
+    CloseHandle(process_info.hProcess);
+    if (wait_result != WAIT_OBJECT_0 || !got_exit_code || exit_code != 0)
+        throw std::runtime_error("An isolated benchmark worker failed.");
+}
+
+void run_aead_comparison()
+{
+    const std::vector<BenchmarkCase> cases = {
+        {1024, 100},
+        {64 * 1024, 10},
+        {1024 * 1024, 3},
+        {4 * 1024 * 1024, 1}
+    };
+
+    std::cout << "\n--- AEAD comparison: Windows CNG ---\n"
+              << "Median of 3 encrypt-only samples; setup excluded; round-trip checked.\n"
+              << "Peak working-set delta includes validation and is page-granular.\n"
+              << std::left << std::setw(27) << "Algorithm"
+              << std::right << std::setw(10) << "Bytes"
+              << std::setw(12) << "Iter/sample"
+              << std::setw(14) << "MiB/s"
+              << std::setw(14) << "Output bytes"
+              << std::setw(18) << "Peak WS delta KiB" << "\n";
+    std::cout.flush();
+
+    for (const BenchmarkCase& test : cases) {
+        for (unsigned algorithm_id = 0; algorithm_id < 3; ++algorithm_id)
+            run_benchmark_process(algorithm_id, test);
+    }
+    std::cout << "Rates are local measurements, not security evaluations.\n";
+}
+#endif
 
 // ============================================================================
 // 6. MAIN (Testing & Vectors)
 // ============================================================================
 void run_test_vectors() {
     std::cout << "--- Cryptographic Test Vectors ---\n";
+    run_aes_gcm_known_answer_test();
+    std::cout << "[PASS] AES-256-GCM known-answer and tag-rejection test\n";
     
     std::string msg = "abc";
     std::vector<uint8_t> pt(msg.begin(), msg.end());
@@ -358,6 +1100,26 @@ void run_test_vectors() {
     if (std::memcmp(hash, sha_expected, 32) != 0) throw std::runtime_error("SHA-256 vector failed.");
     std::cout << "[PASS] SHA-256('abc')\n";
 
+    std::vector<uint8_t> long_message(1000, static_cast<uint8_t>('a'));
+    const std::array<size_t, 6> chunk_sizes = {1, 63, 2, 64, 127, 743};
+    SHA256 long_sha;
+    size_t offset = 0;
+    for (size_t chunk_size : chunk_sizes) {
+        long_sha.update(long_message.data() + offset, chunk_size);
+        offset += chunk_size;
+    }
+    uint8_t long_hash[32];
+    long_sha.final(long_hash);
+    static const uint8_t long_sha_expected[32] = {
+        0x41,0xed,0xec,0xe4,0x2d,0x63,0xe8,0xd9,0xbf,0x51,0x5a,0x9b,0xa6,0x93,0x2e,0x1c,
+        0x20,0xcb,0xc9,0xf5,0xa5,0xd1,0x34,0x64,0x5a,0xdb,0x5d,0xb1,0xb9,0x73,0x7e,0xa3
+    };
+    if (std::memcmp(long_hash, long_sha_expected, 32) != 0)
+        throw std::runtime_error("Chunked multi-block SHA-256 vector failed.");
+    std::cout << "[PASS] Chunked multi-block SHA-256 vector\n";
+    secure_clear(long_message);
+    secure_clear(long_hash, sizeof(long_hash));
+
     std::vector<uint8_t> hmac_key(20, 0x0b);
     std::string hmac_msg_str = "Hi There";
     std::vector<uint8_t> hmac_msg(hmac_msg_str.begin(), hmac_msg_str.end());
@@ -366,19 +1128,58 @@ void run_test_vectors() {
     std::vector<uint8_t> hmac_result = hmac_ctx.finalize(hmac_msg);
     static const uint8_t hmac_expected[32] = {
         0xb0,0x34,0x4c,0x61,0xd8,0xdb,0x38,0x53,0x5c,0xa8,0xaf,0xce,0xaf,0x0b,0xf1,0x2b,
-        0x88,0x1d,0xc2,0x00,0xc9,0x83,0x3d,0xa7,0x26,0xe9,0x37,0x6c,0x2f,0x31,0xa0,0xdb
+        0x88,0x1d,0xc2,0x00,0xc9,0x83,0x3d,0xa7,0x26,0xe9,0x37,0x6c,0x2e,0x32,0xcf,0xf7
     };
     if (hmac_result.size() != 32 || std::memcmp(hmac_result.data(), hmac_expected, 32) != 0)
         throw std::runtime_error("HMAC-SHA256 vector failed.");
     std::cout << "[PASS] HMAC-SHA256 RFC 4231 test vector\n\n";
+
+    HmacSha256Ctx streaming_hmac(hmac_key);
+    streaming_hmac.update(hmac_msg.data(), 3);
+    streaming_hmac.update(hmac_msg.data() + 3, hmac_msg.size() - 3);
+    uint8_t streaming_hmac_result[32];
+    streaming_hmac.finalize(streaming_hmac_result);
+    if (std::memcmp(streaming_hmac_result, hmac_expected, 32) != 0)
+        throw std::runtime_error("Streaming HMAC-SHA256 vector failed.");
+    std::cout << "[PASS] Streaming HMAC-SHA256 vector\n\n";
+    secure_clear(streaming_hmac_result, sizeof(streaming_hmac_result));
 
     secure_clear(hmac_key);
     secure_clear(hmac_msg);
     secure_clear(hmac_result);
 }
 
-int main() {
-    std::cout << "=== VOID CIPHER v4.3 (Hardened Educational AEAD) ===\n\n";
+int main(int argc, char* argv[]) {
+#if defined(_WIN32)
+    if (argc > 1) {
+        try {
+            if (argc != 5 || std::string(argv[1]) != "--benchmark-worker")
+                throw std::runtime_error("Invalid benchmark worker arguments.");
+
+            const unsigned long algorithm_value = std::stoul(argv[2]);
+            const unsigned long long size_value = std::stoull(argv[3]);
+            const unsigned long long iterations_value = std::stoull(argv[4]);
+            if (algorithm_value > 2 ||
+                size_value > std::numeric_limits<size_t>::max() ||
+                iterations_value > std::numeric_limits<size_t>::max())
+                throw std::runtime_error("Benchmark worker argument is out of range.");
+
+            run_benchmark_worker(
+                static_cast<unsigned>(algorithm_value),
+                static_cast<size_t>(size_value),
+                static_cast<size_t>(iterations_value));
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << "[BENCHMARK WORKER FAIL] " << e.what() << "\n";
+            return 1;
+        }
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
+
+    std::cout << "=== VOID CIPHER v6 (AES-256-GCM) ===\n\n";
     try {
         run_test_vectors();
 
@@ -387,32 +1188,52 @@ int main() {
             throw std::runtime_error("CSPRNG failed while generating the master key.");
 
         std::vector<uint8_t> aad = {'U', 'S', 'E', 'R', '_', 'I', 'D', '_', '1'};
-        std::string msg = "Void Cipher v4.3: authenticated encryption test.";
+        std::string msg = "Void Cipher: authenticated encryption test.";
         std::vector<uint8_t> plaintext(msg.begin(), msg.end());
 
-        std::vector<uint8_t> encrypted = VoidCipherV43::encrypt(plaintext, masterKey, aad);
-        std::vector<uint8_t> decrypted = VoidCipherV43::decrypt(encrypted, masterKey, aad);
+        std::vector<uint8_t> encrypted = VoidCipher::encrypt(plaintext, masterKey, aad);
+        std::vector<uint8_t> decrypted = VoidCipher::decrypt(encrypted, masterKey, aad);
         if (decrypted != plaintext) throw std::runtime_error("Round-trip mismatch.");
         std::cout << "[PASS] Encrypt/decrypt round trip\n";
+
+        std::vector<uint8_t> legacy_encrypted =
+            VoidCipher::encrypt_legacy(plaintext, masterKey, aad);
+        std::vector<uint8_t> legacy_decrypted =
+            VoidCipher::decrypt(legacy_encrypted, masterKey, aad);
+        if (legacy_decrypted != plaintext)
+            throw std::runtime_error("Legacy v5 decryption compatibility failed.");
+        std::cout << "[PASS] Legacy v5 decryption compatibility\n";
+
+        const std::vector<uint8_t> empty_plaintext;
+        const std::vector<uint8_t> empty_aad;
+        std::vector<uint8_t> empty_encrypted =
+            VoidCipher::encrypt(empty_plaintext, masterKey, empty_aad);
+        std::vector<uint8_t> empty_decrypted =
+            VoidCipher::decrypt(empty_encrypted, masterKey, empty_aad);
+        if (!empty_decrypted.empty() || empty_encrypted.size() != 29 ||
+            empty_encrypted[0] != 0x06)
+            throw std::runtime_error("Empty-message round trip failed.");
+        std::cout << "[PASS] Empty message with empty AAD\n";
+        secure_clear(empty_encrypted);
 
         std::vector<uint8_t> changed_aad = aad;
         changed_aad[0] ^= 0x01;
         bool aad_detected = false;
         try {
-            VoidCipherV43::decrypt(encrypted, masterKey, changed_aad);
+            VoidCipher::decrypt(encrypted, masterKey, changed_aad);
         } catch (const std::runtime_error&) {
             aad_detected = true;
         }
         if (!aad_detected) throw std::runtime_error("AAD tampering was not detected.");
         std::cout << "[PASS] AAD tampering detected\n";
 
-        std::vector<size_t> positions = {0, 1, 20, encrypted.size() - 32, encrypted.size() - 1};
+        std::vector<size_t> positions = {0, 1, 13, encrypted.size() - 16, encrypted.size() - 1};
         for (size_t pos : positions) {
             std::vector<uint8_t> tampered = encrypted;
             tampered[pos] ^= 0x01;
             bool detected = false;
             try {
-                VoidCipherV43::decrypt(tampered, masterKey, aad);
+                VoidCipher::decrypt(tampered, masterKey, aad);
             } catch (const std::runtime_error&) {
                 detected = true;
             }
@@ -423,7 +1244,7 @@ int main() {
         std::vector<uint8_t> wrong_key(32, 0x5a);
         bool wrong_key_rejected = false;
         try {
-            VoidCipherV43::decrypt(encrypted, wrong_key, aad);
+            VoidCipher::decrypt(encrypted, wrong_key, aad);
         } catch (const std::runtime_error&) {
             wrong_key_rejected = true;
         }
@@ -432,12 +1253,16 @@ int main() {
 
         std::vector<uint8_t> benchmark_plaintext(1024 * 1024, 0xA5);
         auto start = std::chrono::steady_clock::now();
-        std::vector<uint8_t> benchmark_encrypted = VoidCipherV43::encrypt(benchmark_plaintext, masterKey, aad);
-        std::vector<uint8_t> benchmark_decrypted = VoidCipherV43::decrypt(benchmark_encrypted, masterKey, aad);
+        std::vector<uint8_t> benchmark_encrypted = VoidCipher::encrypt(benchmark_plaintext, masterKey, aad);
+        std::vector<uint8_t> benchmark_decrypted = VoidCipher::decrypt(benchmark_encrypted, masterKey, aad);
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
         if (benchmark_decrypted != benchmark_plaintext) throw std::runtime_error("Benchmark round-trip mismatch.");
         std::cout << "[PASS] 1 MiB round trip in " << elapsed << " ms\n";
+
+#if defined(_WIN32)
+        run_aead_comparison();
+#endif
 
         secure_clear(masterKey);
         secure_clear(wrong_key);
@@ -445,6 +1270,8 @@ int main() {
         secure_clear(plaintext);
         secure_clear(encrypted);
         secure_clear(decrypted);
+        secure_clear(legacy_encrypted);
+        secure_clear(legacy_decrypted);
         secure_clear(benchmark_plaintext);
         secure_clear(benchmark_encrypted);
         secure_clear(benchmark_decrypted);

@@ -1,4 +1,4 @@
-# Void Cipher v4.3
+# Void Cipher v6
 
 <div align="center">
 
@@ -9,7 +9,7 @@
 [![Build](https://img.shields.io/github/actions/workflow/status/DEVELOPMENT-X99/Void-Cipher/build.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/DEVELOPMENT-X99/Void-Cipher/actions/workflows/build.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0f172a.svg?style=for-the-badge)](#-build-and-run)
 
-<img src=".github/assets/void-cipher-banner.svg" alt="Void Cipher v4.3 banner" width="100%">
+<img src=".github/assets/void-cipher-banner.svg" alt="Void Cipher project banner" width="100%">
 
 **How an intuitive encryption idea became a chain of cryptanalytic failures—and ultimately a deliberately bounded educational cipher.**
 
@@ -17,21 +17,22 @@
 
 > [!CAUTION]
 > Void Cipher is a **research and education project**, not a reviewed cryptographic library.
-> Its custom SHA-256, HMAC, CTR mode, nonce handling, and MAC composition have not undergone an independent security audit.
+> The current AES-256-GCM provider integration and the legacy v5 decryption path have not undergone an independent security audit.
 > Do **not** use it to protect sensitive or production data.
-> Prefer established implementations such as **AES-256-GCM**, **ChaCha20-Poly1305**, or vetted libraries such as **libsodium**.
+> For production use, prefer a vetted library with a maintained API, secure key management, and independent review.
 
 ---
 
 ## Table of Contents
 
 - [Why Void Cipher?](#why-void-cipher)
-- [The v4.3 Architecture](#the-v43-architecture)
+- [Current v6 Encryption](#current-v6-encryption)
 - [Encryption Format](#encryption-format)
 - [Cryptographic Pipeline](#cryptographic-pipeline)
 - [The Iterative Story](#the-iterative-story)
 - [Security Properties](#security-properties)
 - [Validation and Testing](#validation-and-testing)
+- [AEAD Performance Comparison](#aead-performance-comparison)
 - [Build and Run](#build-and-run)
 - [Repository Map](#repository-map)
 - [Cite This Work](#cite-this-work)
@@ -53,10 +54,10 @@ Spatial metaphor  -->  Mathematical critique  -->  Stream construction
        +------------------------+-------------------------+
                                 |
                                 v
-                    Key separation + Encrypt-then-MAC
+                    Standardized authenticated encryption
                                 |
                                 v
-                         Educational v4.3
+                         Void Cipher v6
 ```
 
 The project demonstrates that adding complexity does not inherently create security.
@@ -64,56 +65,36 @@ Early versions were built around spatial coordinates and positional transformati
 Cryptanalysis exposed coordinate leakage, impossible perfect-secrecy claims, wasted entropy,
 side-channel exposure, and implementation vulnerabilities.
 
-The final architecture abandons those spatial concepts and preserves only a small, inspectable
-C++ implementation of a **HMAC-SHA256-derived, CTR-style encrypt-then-MAC design**.
+The current default uses **AES-256-GCM** through Windows CNG on Windows and OpenSSL EVP
+on other supported platforms. The custom v5 construction is retained only for backward
+decryption and the educational benchmark; new encryption does not use it.
 
----
-
-## The v4.3 Architecture
+## Current v6 Encryption
 
 ### Core components
 
 | Component | Responsibility |
 |---|---|
-| OS CSPRNG | Generates the 16-byte nonce from the system random source |
-| SHA-256 | Provides the hash primitive used during HMAC construction |
-| HMAC-SHA256 | Derives separate encryption and authentication subkeys |
-| CTR-style generator | Produces 32-byte blocks from nonce and big-endian counter |
-| Encrypt-then-MAC | Authenticates AAD, nonce, ciphertext, and ciphertext length |
-| Constant-time comparison | Accumulates tag differences without an early exit |
-| Secure clearing | Attempts to wipe sensitive vectors and context data where supported |
-
-### High-level design
-
-<img src=".github/assets/void-cipher-architecture.svg" alt="Void Cipher v4.3 architecture" width="100%">
+| AES-256-GCM | Authenticated encryption provided by Windows CNG or OpenSSL EVP |
+| 32-byte key | Required exact key size; the API does not derive keys from passwords |
+| OS CSPRNG | Generates a 12-byte nonce for each encryption |
+| 16-byte tag | Authenticates ciphertext, nonce, associated data, and the format version |
+| v5 compatibility | Existing v5 records can still be decrypted; new encryption writes v6 |
 
 ```mermaid
 flowchart LR
-    MK[32-byte master key]
-    N[16-byte random nonce]
+    MK[32-byte key]
+    N[12-byte random nonce]
     PT[Plaintext]
     AAD[Associated data]
+    VER[Version byte]
 
-    MK --> KDFENC[HMAC-SHA256 enc label]
-    N --> KDFENC
-    MK --> KDFMAC[HMAC-SHA256 mac label]
-    N --> KDFMAC
-
-    KDFENC --> KS[32-byte keystream blocks]
-    N --> KS
-    PT --> XOR[XOR]
-    KS --> XOR
-    XOR --> CT[Ciphertext]
-
-    AAD --> TAG[HMAC-SHA256]
-    N --> TAG
-    CT --> TAG
-    KDFMAC --> TAG
-    TAG --> MAC[32-byte authentication tag]
-
-    CT --> OUT[Version + nonce + ciphertext + tag]
-    N --> OUT
-    MAC --> OUT
+    MK --> AEAD[AES-256-GCM]
+    N --> AEAD
+    PT --> AEAD
+    AAD --> AEAD
+    VER --> AEAD
+    AEAD --> OUT[Version + nonce + ciphertext + 16-byte tag]
 ```
 
 ---
@@ -122,26 +103,35 @@ flowchart LR
 
 ```text
 Offset  Size       Field
-0       1 byte     Version: 0x05
-1       16 bytes   Random nonce
-17      N bytes    Ciphertext
-17 + N  32 bytes   HMAC-SHA256 authentication tag
+0       1 byte     Version: 0x06
+1       12 bytes   Random nonce
+13      N bytes    Ciphertext
+13 + N  16 bytes   AES-GCM authentication tag
 ```
 
-The minimum valid record size is **49 bytes**: 1-byte version + 16-byte nonce + 32-byte tag.
-The implementation does not embed plaintext length in the clear beyond the ciphertext length used in the MAC input.
+The minimum valid record size is **29 bytes**: 1-byte version + 12-byte nonce + 16-byte tag.
+The version byte is authenticated together with the caller-provided AAD.
+The implementation limits serialized records to at most \(2^{32}-1\) bytes to fit the
+cross-platform provider APIs.
 
-### Key derivation
+### Key and nonce policy
 
-The master key must contain at least 32 bytes.
+The key must be exactly 32 bytes. This API accepts raw key bytes; it does not turn a password
+into a cryptographic key. Use a standard password-based KDF and a unique salt in any password
+workflow.
 
-```text
-K_enc = HMAC-SHA256(master_key, "enc" || nonce)
-K_mac = HMAC-SHA256(master_key, "mac" || nonce)
-```
+AES-GCM requires a nonce to be unique for each encryption under the same key. Void Cipher
+generates a random 96-bit nonce from the OS CSPRNG; this makes collisions unlikely at ordinary
+volumes but does not guarantee uniqueness. The API does not track nonce use, so applications
+must manage per-key encryption volume and rotate keys. VM snapshots or restoring old state can
+also repeat random-generator state.
 
-Domain-separation labels and the random nonce prevent encryption and authentication keys
-from being treated as a shared HMAC context.
+## Design References
+
+- [NIST SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final): Galois/Counter Mode (GCM)
+- [RFC 5116](https://www.rfc-editor.org/rfc/rfc5116): AEAD interface, AES-256-GCM profile, and nonce requirements
+- [Microsoft CNG authenticated cipher API](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/ns-bcrypt-bcrypt_authenticated_cipher_mode_info)
+- [OpenSSL EVP encryption API](https://docs.openssl.org/3.5/man3/EVP_EncryptInit/)
 
 ---
 
@@ -152,22 +142,16 @@ from being treated as a shared HMAC context.
 ```mermaid
 sequenceDiagram
     actor C as Caller
-    participant V as VoidCipherV43
+    participant V as Void Cipher
     participant RNG as OS CSPRNG
-    participant H as HMAC-SHA256
+    participant AEAD as AES-256-GCM provider
 
     C->>V: plaintext + 32-byte key + optional AAD
-    V->>RNG: generate 16-byte nonce
+    V->>RNG: generate 12-byte nonce
     RNG-->>V: nonce
-    V->>H: derive K_enc and K_mac
-    loop every 32 ciphertext bytes
-        V->>H: nonce || big-endian counter
-        H-->>V: 32-byte keystream
-        V->>V: ciphertext = plaintext XOR keystream
-    end
-    V->>H: HMAC(K_mac, AAD || len(AAD) || nonce || ciphertext || len(ciphertext))
-    H-->>V: 32-byte tag
-    V-->>C: 0x05 || nonce || ciphertext || tag
+    V->>AEAD: encrypt and authenticate (version || AAD)
+    AEAD-->>V: ciphertext + 16-byte tag
+    V-->>C: 0x06 || nonce || ciphertext || tag
 ```
 
 ### Decryption
@@ -177,25 +161,20 @@ Decryption verifies the record before producing plaintext:
 ```mermaid
 sequenceDiagram
     actor C as Caller
-    participant V as VoidCipherV43
-    participant H as HMAC-SHA256
+    participant V as Void Cipher
+    participant AEAD as AES-256-GCM provider
 
     C->>V: encrypted record + key + AAD
     V->>V: parse version, nonce, ciphertext, and tag
-    V->>H: derive K_enc and K_mac
-    V->>H: recompute authentication tag
-    H-->>V: expected tag
-    V->>V: constant-time tag comparison
-    alt tag mismatch
+    V->>AEAD: authenticate and decrypt (version || AAD)
+    alt authentication fails
         V-->>C: integrity failure
-    else tag matches
-        V->>V: decrypt CTR blocks
+    else authentication succeeds
         V-->>C: plaintext
     end
 ```
 
-This order is important: the implementation performs integrity verification before decrypting
-and releasing plaintext.
+The AEAD provider does not return plaintext to the caller unless authentication succeeds.
 
 ---
 
@@ -207,6 +186,7 @@ and releasing plaintext.
 | **v2.0** | Positional pseudo-ITS design | Shannon's theorem rejected the perfect-secrecy claim because a 64-bit key cannot equal the entropy of arbitrarily larger messages. |
 | **v3.0** | Public Q-Block with HMAC output | HMAC material was discarded aggressively, the effective state collapsed, and public data-dependent memory access enabled cache-side-channel analysis. |
 | **v4.3** | Derived-key CTR-style construction | Added nonce randomness, domain-separated subkeys, a 64-bit big-endian counter, authenticated length framing, HMAC tags, validation vectors, and secure-wipe routines. |
+| **v6** | AES-256-GCM via platform providers | Replaced the custom construction for new encryption; retained v5 decryption for compatibility. |
 
 The [cryptanalysis report](docs/Void_Cipher_Report.tex) and
 [cryptographic notes](docs/Cryptanalysis_Notes.md) explain the failures and
@@ -218,25 +198,22 @@ the engineering lessons in detail.
 
 What the current design intentionally provides:
 
-- Random 16-byte nonces from `BCryptGenRandom` on Windows or `getrandom` on Linux
-- Independent encryption and authentication subkeys derived from the master key
-- 64-bit big-endian counters with a 32-byte block keystream unit
-- Binding of ciphertext, nonce, AAD, and encoded lengths into the MAC
-- Integrity rejection for malformed versions, wrong keys, changed AAD, and tampered records
-- SHA-256 and RFC 4231 HMAC assertions during startup
-- No plaintext output until the MAC has been verified
+- AES-256-GCM through CNG on Windows and OpenSSL EVP on Linux
+- Random 12-byte nonces from the operating-system CSPRNG
+- Authentication of the version byte and caller-provided AAD
+- Rejection of wrong keys, changed AAD, and tampered records
+- An AES-256-GCM known-answer test and authenticated-decryption failure test
+- Backward decryption support for v5 records
 
 What it does **not** establish:
 
 - Independent cryptographic review or certification
-- Security against all implementation-side channels
-- Formal IND-CCA/AEAD proof for this custom composition
-- Nonce abuse resistance
+- Safe key storage, password-based key derivation, or application-level key management
+- Guaranteed nonce uniqueness across processes, restored backups, or VM snapshots
 - Resistance to quantum cryptanalysis at a production-security level
-- A replacement for standards reviewed and maintained by cryptographers
 
-A 32-byte master key defines a 256-bit symmetric key class, but this is not equivalent
-to a proof of implementation security or an endorsement for production use.
+Using a standardized primitive does not constitute a security audit or an endorsement for
+production use; applications still need correct key and nonce management.
 
 ---
 
@@ -247,15 +224,40 @@ The executable runs its checks before the smoke-test stage:
 | Validation | Purpose |
 |---|---|
 | NIST SHA-256 vector | Verify SHA-256 padding, compression, and digest output |
+| Chunked multi-block SHA-256 vector | Exercise block-boundary updates |
 | RFC 4231 HMAC vector | Verify HMAC key processing and digest output |
+| Streaming HMAC vector | Verify incremental authentication updates |
 | Encrypt/decrypt round trip | Verify complete message reconstruction |
+| Empty message and AAD | Verify the minimum-size authenticated record |
 | AAD tampering | Verify metadata authentication |
 | Version, nonce, ciphertext, and tag tampering | Verify all major record fields |
-| Wrong-key rejection | Verify key separation and MAC failure behavior |
+| AES-256-GCM known-answer tests | Verify empty and non-empty messages against fixed NIST test vectors |
+| Wrong-key rejection | Verify authenticated decryption rejects an incorrect key |
+| Legacy v5 decryption | Verify backward compatibility for existing records |
 | 1 MiB round trip | Exercise a larger input and report elapsed time |
+| AEAD comparison | Compare the legacy v5 construction and Windows CNG algorithms |
 
 The CI workflow builds and executes the validation binary on
 **Ubuntu and Windows**.
+
+---
+
+## AEAD Performance Comparison
+
+On Windows, the executable compares the **legacy v5 construction** with the platform CNG implementations of
+**AES-256-GCM** and **ChaCha20-Poly1305** at 1 KiB, 64 KiB, 1 MiB, and 4 MiB. It reports
+the median throughput from three encrypt-only samples, serialized output size, and peak
+working-set increase. Each algorithm/message-size pair runs in an isolated worker process.
+Each implementation is round-trip checked; each encryption uses a fresh random nonce.
+
+Provider/key setup is excluded from timing. The v6 encryption path uses AES-256-GCM through
+CNG on Windows, so its legacy comparison row is not the current default. This is an
+application-level measurement, not a primitive-only benchmark or a security evaluation. Working-set readings
+are process-level, page-granular, and include the round-trip check. RSA is not included:
+RSA is asymmetric and is not a comparable bulk-data AEAD.
+
+The benchmark preserves the earlier custom implementation as a clearly labeled legacy
+baseline; its measurements do not indicate security or competitiveness.
 
 ---
 
@@ -265,7 +267,7 @@ The CI workflow builds and executes the validation binary on
 
 - CMake 3.10 or newer
 - A C++17 compiler
-- Windows or Linux
+- Windows, or Linux with OpenSSL development files
 
 ### Configure and build
 
@@ -282,7 +284,7 @@ cmake --build build --config Release
 .\build\Release\void_cipher.exe
 ```
 
-**Linux / macOS**
+**Linux**
 
 ```bash
 ./build/void_cipher
@@ -300,7 +302,7 @@ Void-Cipher/
 ├── .github/
 │   └── workflows/build.yml      # Cross-platform CI
 ├── src/
-│   └── void_cipher.cpp         # v4.3 implementation and validation program
+│   └── void_cipher.cpp         # v6 AES-GCM API, v5 decryption, and validation program
 ├── legacy/
 │   └── legacy_v1_flawed.cpp    # Historical flawed prototype
 ├── docs/
