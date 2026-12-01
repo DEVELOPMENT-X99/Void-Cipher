@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620" role="img" aria-labelledby="title desc">
+  <title id="title">Void Cipher v4.3 architecture</title>
+  <desc id="desc">Data flow from master key and nonce through key derivation, CTR-style encryption, and authentication.</desc>
+  <defs>
+    <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#101827"/>
+      <stop offset="1" stop-color="#1e293b"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#22d3ee"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="620" rx="18" fill="#070b16"/>
+  <g stroke="#334155" stroke-width="1" opacity=".55">
+    <path d="M0 60H1200M0 120H1200M0 180H1200M0 240H1200M0 300H1200M0 360H1200M0 420H1200M0 480H1200M0 540H1200M0 600H1200"/>
+    <path d="M60 0V620M120 0V620M180 0V620M240 0V620M300 0V620M360 0V620M420 0V620M480 0V620M540 0V620M600 0V620M660 0V620M720 0V620M780 0V620M840 0V620M900 0V620M960 0V620M1020 0V620M1080 0V620M1140 0V620"/>
+  </g>
+
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <text x="58" y="55" fill="#f8fafc" font-size="28" font-weight="750">v4.3 SECURITY PIPELINE</text>
+    <text x="58" y="82" fill="#94a3b8" font-size="16">Domain-separated encryption and authentication</text>
+
+    <g>
+      <rect x="58" y="125" width="210" height="94" rx="14" fill="url(#panel)" stroke="#475569"/>
+      <text x="163" y="158" fill="#67e8f9" text-anchor="middle" font-size="16" font-weight="700">MASTER KEY</text>
+      <text x="163" y="188" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="20">≥ 32 bytes</text>
+    </g>
+    <g>
+      <rect x="58" y="275" width="210" height="94" rx="14" fill="url(#panel)" stroke="#475569"/>
+      <text x="163" y="308" fill="#67e8f9" text-anchor="middle" font-size="16" font-weight="700">OS CSPRNG</text>
+      <text x="163" y="338" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="20">16-byte nonce</text>
+    </g>
+    <g>
+      <rect x="58" y="425" width="210" height="94" rx="14" fill="url(#panel)" stroke="#475569"/>
+      <text x="163" y="458" fill="#67e8f9" text-anchor="middle" font-size="16" font-weight="700">ASSOCIATED DATA</text>
+      <text x="163" y="488" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="20">AAD + lengths</text>
+    </g>
+
+    <g>
+      <rect x="348" y="125" width="220" height="94" rx="14" fill="#10243a" stroke="#22d3ee"/>
+      <text x="458" y="158" fill="#67e8f9" text-anchor="middle" font-size="16" font-weight="700">KEY DERIVATION</text>
+      <text x="458" y="188" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="18">HMAC-SHA256</text>
+    </g>
+    <g>
+      <rect x="348" y="275" width="220" height="94" rx="14" fill="#10243a" stroke="#22d3ee"/>
+      <text x="458" y="308" fill="#67e8f9" text-anchor="middle" font-size="16" font-weight="700">K_enc · K_mac</text>
+      <text x="458" y="338" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="18">independent subkeys</text>
+    </g>
+
+    <g>
+      <rect x="648" y="125" width="220" height="94" rx="14" fill="#172554" stroke="#818cf8"/>
+      <text x="758" y="158" fill="#a5b4fc" text-anchor="middle" font-size="16" font-weight="700">CTR-STYLE ENGINE</text>
+      <text x="758" y="188" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="18">nonce + counter</text>
+    </g>
+    <g>
+      <rect x="648" y="275" width="220" height="94" rx="14" fill="#172554" stroke="#818cf8"/>
+      <text x="758" y="308" fill="#a5b4fc" text-anchor="middle" font-size="16" font-weight="700">XOR BLOCKS</text>
+      <text x="758" y="338" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="18">plaintext ⊕ stream</text>
+    </g>
+    <g>
+      <rect x="648" y="425" width="220" height="94" rx="14" fill="#3f1d3d" stroke="#c084fc"/>
+      <text x="758" y="458" fill="#d8b4fe" text-anchor="middle" font-size="16" font-weight="700">AUTHENTICATION</text>
+      <text x="758" y="488" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="18">HMAC-SHA256</text>
+    </g>
+
+    <g>
+      <rect x="948" y="125" width="194" height="94" rx="14" fill="#063b42" stroke="#22d3ee"/>
+      <text x="1045" y="158" fill="#67e8f9" text-anchor="middle" font-size="16" font-weight="700">CIPHERTEXT</text>
+      <text x="1045" y="188" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="20">N bytes</text>
+    </g>
+    <g>
+      <rect x="948" y="275" width="194" height="94" rx="14" fill="#052e35" stroke="#22d3ee"/>
+      <text x="1045" y="308" fill="#67e8f9" text-anchor="middle" font-size="16" font-weight="700">TAG</text>
+      <text x="1045" y="338" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="20">32 bytes</text>
+    </g>
+    <g>
+      <rect x="948" y="425" width="194" height="94" rx="14" fill="#0f172a" stroke="#94a3b8"/>
+      <text x="1045" y="458" fill="#cbd5e1" text-anchor="middle" font-size="16" font-weight="700">FINAL RECORD</text>
+      <text x="1045" y="488" fill="#f8fafc" text-anchor="middle" font-family="Consolas, monospace" font-size="16">05 || nonce || ct || tag</text>
+    </g>
+
+    <g fill="none" stroke="#22d3ee" stroke-width="3" marker-end="url(#arrow)">
+      <path d="M268 172H348"/>
+      <path d="M268 322H348"/>
+      <path d="M458 219V275"/>
+      <path d="M568 322H648"/>
+      <path d="M458 219V322"/>
+      <path d="M868 172H948"/>
+      <path d="M868 322H948"/>
+      <path d="M268 472H648"/>
+      <path d="M868 472H948"/>
+    </g>
+  </g>
+</svg>
