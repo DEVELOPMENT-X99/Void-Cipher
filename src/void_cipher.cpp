@@ -6,6 +6,8 @@
 #include <iomanip>
 #include <stdexcept>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 
 // ============================================================================
 // 1. OS-LEVEL SECURE RANDOMNESS (CSPRNG)
@@ -23,7 +25,10 @@ inline bool secure_random(uint8_t* buf, size_t len) {
     size_t got = 0;
     while (got < len) {
         ssize_t r = getrandom(buf + got, len - got, 0);
-        if (r < 0) return false;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
         got += (size_t)r;
     }
     return true;
@@ -102,6 +107,12 @@ private:
 
 public:
     SHA256() { init(); }
+    ~SHA256() {
+        secure_clear(state, sizeof(state));
+        secure_clear(data, sizeof(data));
+        secure_clear(&bitlen, sizeof(bitlen));
+        datalen = 0;
+    }
     void init() {
         datalen = 0; bitlen = 0;
         state[0] = 0x6a09e667; state[1] = 0xbb67ae85; state[2] = 0x3c6ef372; state[3] = 0xa54ff53a;
@@ -167,6 +178,10 @@ public:
         secure_clear(ipad, sizeof(ipad));
     }
 
+    ~HmacSha256Ctx() {
+        secure_clear(opad, sizeof(opad));
+    }
+
     void reset() {
         SHA256 initial_inner = inner;
         this->inner = initial_inner;
@@ -198,6 +213,12 @@ bool constant_time_compare(const std::vector<uint8_t>& a, const std::vector<uint
 
 class VoidCipherV43 {
 public:
+    static void append_u64_be(std::vector<uint8_t>& out, uint64_t value) {
+        for (int b = 7; b >= 0; --b) {
+            out.push_back(static_cast<uint8_t>((value >> (b * 8)) & 0xff));
+        }
+    }
+
     static std::vector<uint8_t> encrypt(
         const std::vector<uint8_t>& plaintext, 
         const std::vector<uint8_t>& masterKey,
@@ -231,12 +252,15 @@ public:
             for (size_t j = 0; j < 32 && i + j < plaintext.size(); ++j) {
                 ciphertext[i + j] = plaintext[i + j] ^ keystream[j];
             }
+            secure_clear(keystream);
         }
 
         std::vector<uint8_t> mac_data;
         mac_data.insert(mac_data.end(), aad.begin(), aad.end());
+        append_u64_be(mac_data, static_cast<uint64_t>(aad.size()));
         mac_data.insert(mac_data.end(), nonce.begin(), nonce.end());
         mac_data.insert(mac_data.end(), ciphertext.begin(), ciphertext.end());
+        append_u64_be(mac_data, static_cast<uint64_t>(ciphertext.size()));
         
         std::vector<uint8_t> mac = HmacSha256Ctx(K_mac).finalize(mac_data);
 
@@ -245,6 +269,11 @@ public:
         final_output.insert(final_output.end(), nonce.begin(), nonce.end());
         final_output.insert(final_output.end(), ciphertext.begin(), ciphertext.end());
         final_output.insert(final_output.end(), mac.begin(), mac.end());
+
+        secure_clear(K_enc);
+        secure_clear(K_mac);
+        secure_clear(mac);
+        secure_clear(ciphertext);
         
         return final_output;
     }
@@ -273,12 +302,18 @@ public:
 
         std::vector<uint8_t> mac_data;
         mac_data.insert(mac_data.end(), aad.begin(), aad.end());
+        append_u64_be(mac_data, static_cast<uint64_t>(aad.size()));
         mac_data.insert(mac_data.end(), nonce.begin(), nonce.end());
         mac_data.insert(mac_data.end(), ciphertext.begin(), ciphertext.end());
+        append_u64_be(mac_data, static_cast<uint64_t>(ciphertext.size()));
         
         std::vector<uint8_t> expected_mac = HmacSha256Ctx(K_mac).finalize(mac_data);
 
         if (!constant_time_compare(mac, expected_mac)) {
+            secure_clear(K_enc);
+            secure_clear(K_mac);
+            secure_clear(expected_mac);
+            secure_clear(mac);
             throw std::runtime_error("INTEGRITY FAILURE.");
         }
 
@@ -294,7 +329,13 @@ public:
             for (size_t j = 0; j < 32 && i + j < ciphertext.size(); ++j) {
                 plaintext[i + j] = ciphertext[i + j] ^ keystream[j];
             }
+            secure_clear(keystream);
         }
+
+        secure_clear(K_enc);
+        secure_clear(K_mac);
+        secure_clear(expected_mac);
+        secure_clear(mac);
 
         return plaintext;
     }
@@ -310,9 +351,12 @@ void run_test_vectors() {
     std::vector<uint8_t> pt(msg.begin(), msg.end());
     uint8_t hash[32];
     SHA256 sha; sha.update(pt.data(), pt.size()); sha.final(hash);
-    std::cout << "SHA-256('abc'): ";
-    for (int i = 0; i < 32; ++i) std::cout << std::hex << std::setw(2) << std::setfill('0') << (int)hash[i];
-    std::cout << "\n";
+    static const uint8_t sha_expected[32] = {
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+    };
+    if (std::memcmp(hash, sha_expected, 32) != 0) throw std::runtime_error("SHA-256 vector failed.");
+    std::cout << "[PASS] SHA-256('abc')\n";
 
     std::vector<uint8_t> hmac_key(20, 0x0b);
     std::string hmac_msg_str = "Hi There";
@@ -320,43 +364,94 @@ void run_test_vectors() {
     
     HmacSha256Ctx hmac_ctx(hmac_key);
     std::vector<uint8_t> hmac_result = hmac_ctx.finalize(hmac_msg);
-    
-    std::cout << "HMAC('Hi There'): ";
-    for (int i = 0; i < 32; ++i) std::cout << std::hex << std::setw(2) << std::setfill('0') << (int)hmac_result[i];
-    std::cout << "\n\n";
+    static const uint8_t hmac_expected[32] = {
+        0xb0,0x34,0x4c,0x61,0xd8,0xdb,0x38,0x53,0x5c,0xa8,0xaf,0xce,0xaf,0x0b,0xf1,0x2b,
+        0x88,0x1d,0xc2,0x00,0xc9,0x83,0x3d,0xa7,0x26,0xe9,0x37,0x6c,0x2f,0x31,0xa0,0xdb
+    };
+    if (hmac_result.size() != 32 || std::memcmp(hmac_result.data(), hmac_expected, 32) != 0)
+        throw std::runtime_error("HMAC-SHA256 vector failed.");
+    std::cout << "[PASS] HMAC-SHA256 RFC 4231 test vector\n\n";
+
+    secure_clear(hmac_key);
+    secure_clear(hmac_msg);
+    secure_clear(hmac_result);
 }
 
 int main() {
-    std::cout << "=== VOID CIPHER v4.3 (Fully Hardened) ===\n\n";
-    run_test_vectors();
-
-    std::vector<uint8_t> masterKey(32);
-    secure_random(masterKey.data(), 32); 
-
-    std::vector<uint8_t> aad = {'U', 'S', 'E', 'R', '_', 'I', 'D', '_', '1'}; 
-    std::string msg = "Void Cipher v4.3: Secure and Optimized.";
-    std::vector<uint8_t> plaintext(msg.begin(), msg.end());
-
-    std::cout << "Original: " << msg << "\n";
-
-    std::vector<uint8_t> encrypted = VoidCipherV43::encrypt(plaintext, masterKey, aad);
-    std::cout << "[SUCCESS] Encrypted. Size: " << encrypted.size() << " bytes\n";
-
-    std::vector<uint8_t> decrypted = VoidCipherV43::decrypt(encrypted, masterKey, aad);
-    std::cout << "Decrypted: " << std::string(decrypted.begin(), decrypted.end()) << "\n";
-
-    secure_clear(masterKey);
-    secure_clear(plaintext);
-    secure_clear(decrypted);
-
-    std::cout << "\n--- Security Test (Tampering) ---\n";
-    encrypted[20] ^= 0xFF;
+    std::cout << "=== VOID CIPHER v4.3 (Hardened Educational AEAD) ===\n\n";
     try {
-        VoidCipherV43::decrypt(encrypted, masterKey, aad);
-        std::cout << "[FAIL] System did not detect tampering!\n";
-    } catch (const std::exception& e) {
-        std::cout << "[PASS] Tampering detected: " << e.what() << "\n";
-    }
+        run_test_vectors();
 
-    return 0;
+        std::vector<uint8_t> masterKey(32);
+        if (!secure_random(masterKey.data(), masterKey.size()))
+            throw std::runtime_error("CSPRNG failed while generating the master key.");
+
+        std::vector<uint8_t> aad = {'U', 'S', 'E', 'R', '_', 'I', 'D', '_', '1'};
+        std::string msg = "Void Cipher v4.3: authenticated encryption test.";
+        std::vector<uint8_t> plaintext(msg.begin(), msg.end());
+
+        std::vector<uint8_t> encrypted = VoidCipherV43::encrypt(plaintext, masterKey, aad);
+        std::vector<uint8_t> decrypted = VoidCipherV43::decrypt(encrypted, masterKey, aad);
+        if (decrypted != plaintext) throw std::runtime_error("Round-trip mismatch.");
+        std::cout << "[PASS] Encrypt/decrypt round trip\n";
+
+        std::vector<uint8_t> changed_aad = aad;
+        changed_aad[0] ^= 0x01;
+        bool aad_detected = false;
+        try {
+            VoidCipherV43::decrypt(encrypted, masterKey, changed_aad);
+        } catch (const std::runtime_error&) {
+            aad_detected = true;
+        }
+        if (!aad_detected) throw std::runtime_error("AAD tampering was not detected.");
+        std::cout << "[PASS] AAD tampering detected\n";
+
+        std::vector<size_t> positions = {0, 1, 20, encrypted.size() - 32, encrypted.size() - 1};
+        for (size_t pos : positions) {
+            std::vector<uint8_t> tampered = encrypted;
+            tampered[pos] ^= 0x01;
+            bool detected = false;
+            try {
+                VoidCipherV43::decrypt(tampered, masterKey, aad);
+            } catch (const std::runtime_error&) {
+                detected = true;
+            }
+            if (!detected) throw std::runtime_error("Ciphertext tampering was not detected.");
+        }
+        std::cout << "[PASS] Version, nonce, ciphertext, and tag tampering detected\n";
+
+        std::vector<uint8_t> wrong_key(32, 0x5a);
+        bool wrong_key_rejected = false;
+        try {
+            VoidCipherV43::decrypt(encrypted, wrong_key, aad);
+        } catch (const std::runtime_error&) {
+            wrong_key_rejected = true;
+        }
+        if (!wrong_key_rejected) throw std::runtime_error("Wrong-key decrypt unexpectedly succeeded.");
+        std::cout << "[PASS] Wrong master key rejected\n";
+
+        std::vector<uint8_t> benchmark_plaintext(1024 * 1024, 0xA5);
+        auto start = std::chrono::steady_clock::now();
+        std::vector<uint8_t> benchmark_encrypted = VoidCipherV43::encrypt(benchmark_plaintext, masterKey, aad);
+        std::vector<uint8_t> benchmark_decrypted = VoidCipherV43::decrypt(benchmark_encrypted, masterKey, aad);
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        if (benchmark_decrypted != benchmark_plaintext) throw std::runtime_error("Benchmark round-trip mismatch.");
+        std::cout << "[PASS] 1 MiB round trip in " << elapsed << " ms\n";
+
+        secure_clear(masterKey);
+        secure_clear(wrong_key);
+        secure_clear(aad);
+        secure_clear(plaintext);
+        secure_clear(encrypted);
+        secure_clear(decrypted);
+        secure_clear(benchmark_plaintext);
+        secure_clear(benchmark_encrypted);
+        secure_clear(benchmark_decrypted);
+        std::cout << "\nAll tests passed.\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[FAIL] " << e.what() << "\n";
+        return 1;
+    }
 }
