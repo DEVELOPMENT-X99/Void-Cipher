@@ -90,7 +90,7 @@
 \section*{Abstract}
 This report presents a cryptographic retrospective on the development of the "Void Cipher" family (versions 1.0 through 4.3). Initially conceived as a positional data-hiding mechanism with claims of Information-Theoretic Security (ITS), the architecture underwent multiple iterations. This document evaluates those designs through the lens of cryptanalysis. We demonstrate that the initial spatial models failed due to the absence of Shannon entropy bounds and the "Mask Neutralization" flaw. We further analyze the intermediate iteration (v3.0): assuming HMAC-SHA256 is a secure PRF, its core keystream generator was theoretically sound. However, the overall construction severely limited the effective randomness per keystream byte by collapsing the 256-bit PRF output into a 20-bit index, suffered from architectural side-channels, and incurred massive computational waste. Version 4.3 abandoned the spatial architecture in favor of a custom educational AEAD construction; it was not a standardized cipher.
 
-\noindent\textit{Status note: This report describes the historical v4.3 implementation. The current v6 record format uses AES-256-GCM through platform providers and retains v5-format decryption for compatibility. The v7.0 material below describes a non-production research prototype: its 61-bit Shamir demo reconstructs a toy secret in-process, while MPC, QKD, PUF, and enclave components are not implemented.}
+\noindent\textit{Status note: This report describes the historical v4.3 implementation. The current v6 record format uses AES-256-GCM through platform providers and retains v5-format decryption for compatibility. The v7.0 material below describes a non-production prototype: its bytewise GF(2^8) Shamir demo reconstructs test data in-process, while MPC, QKD, PUF, and enclave components are not implemented.}
 
 \section{Introduction and Self-Critique}
 \textit{This document is a self-critique by the original author.}
@@ -140,6 +140,114 @@ The spatial architecture was abandoned. The v4.3 code was a custom AEAD (Encrypt
 
 \section{Conclusion}
 The Void Cipher project serves as a case study in cryptographic design. It demonstrated that intuitive metaphors do not translate into mathematical security. The v4.3 code was a custom educational AEAD construction, not a standardized primitive. The current v6 format uses AES-256-GCM through platform providers, but this project has not undergone independent security review. Production applications should use established, maintained cryptographic libraries and carefully manage keys and nonces.
+
+\clearpage
+\section{Security Analysis and Limits}
+
+\subsection{Threat Model and Scope}
+The v7 material is a non-production prototype. It contains bytewise Shamir arithmetic,
+a strict version-header helper, and interface boundaries for policy validation and MPC.
+It does not implement a distributed service, distributed key generation, threshold AEAD,
+or an MPC protocol. Consequently, this section analyzes the mathematical sharing
+construction and states the limits of the architecture; it does not claim that the
+repository currently provides threshold decryption or protection from server compromise.
+
+The target threat model assumes that a key is split among five independently administered
+parties and that at most two shares are exposed. A real deployment would additionally need
+to specify the MPC adversary model, authenticated communication, setup assumptions,
+endpoint trust, recovery, and policy storage. Compromise of three shares crosses the
+Shamir threshold. Compromise of the trusted endpoint or MPC implementation is outside the
+sharing theorem.
+
+\subsection{Shamir 3-of-5: Bytewise GF(2^8)}
+Let \(\mathbb{F}_{2^8}\) be the finite field defined by the irreducible polynomial
+\(p(z)=z^8+z^4+z^3+z+1\). For each secret byte \(s\), independently sample
+\(a_1,a_2 \xleftarrow{\$} \mathbb{F}_{2^8}\) and define
+\[
+    f_s(x)=s+a_1x+a_2x^2.
+\]
+The five shares for this byte are \((i,f_s(i))\), with distinct, nonzero
+\(i\in\{1,2,3,4,5\}\). A byte string is shared by applying this construction
+independently to each byte with fresh coefficients.
+
+\paragraph{Privacy for at most two shares.}
+For any \(m\leq 2\) distinct nonzero evaluation points \(x_1,\ldots,x_m\), the observed
+values after subtracting the secret,
+\[
+    f_s(x_j)-s = a_1x_j+a_2x_j^2,\quad 1\leq j\leq m,
+\]
+are the image of a uniform coefficient vector \((a_1,a_2)\) under a rank-\(m\) linear
+map over \(\mathbb{F}_{2^8}\). The rank is \(m\): for two distinct nonzero points, the
+determinant \(x_1x_2^2-x_2x_1^2=x_1x_2(x_2-x_1)\) is nonzero. Therefore the observations
+are uniformly distributed independently of \(s\). This is perfect secrecy of the shares
+for fewer than three observations in the ideal mathematical model.
+
+\paragraph{Reconstruction from three shares.}
+For three distinct points, the Vandermonde matrix with rows \((1,x_i,x_i^2)\) is
+invertible because its determinant is the product of nonzero pairwise differences.
+The three evaluations uniquely determine the degree-two polynomial and hence \(s=f_s(0)\).
+Equivalently, for a quorum \(I\) of size three,
+\[
+    s=f_s(0)=\sum_{i\in I} f_s(x_i)
+    \prod_{\substack{j\in I\\j\ne i}}\frac{-x_j}{x_i-x_j}.
+\]
+Operations are in \(\mathbb{F}_{2^8}\); subtraction is XOR. The prototype tests all ten
+3-of-5 subsets for a test byte string. Its single-process test explicitly reconstructs
+that string and is not an MPC execution.
+
+\paragraph{What the theorem does not prove.}
+The theorem protects the secret value from fewer than three shares; it does not provide
+share integrity, availability, authenticated transport, secure erasure, distributed key
+generation, or threshold evaluation of AES-GCM. A central dealer that knows the original
+secret remains a point of exposure. Shares require authenticated handling, and production
+systems require a reviewed protocol for setup and computation. The GF(2^8) implementation
+is a prototype and has not undergone independent side-channel or cryptographic review.
+
+\subsection{Computational AEAD Is Not Information-Theoretic Security}
+The current executable uses AES-256-GCM for new v6 records. Its confidentiality and
+integrity are computational properties under the assumptions and usage limits of the
+primitive and its implementation. Shamir sharing the AES key does not change those
+properties into information-theoretic security: an adversary who can recover the key or
+otherwise break the underlying AEAD is not constrained by the fact that the key was once
+stored as shares. Threshold computation can change key-exposure boundaries, but it does
+not strengthen the primitive against an unbounded computational adversary.
+
+AddressSanitizer and UndefinedBehaviorSanitizer can detect certain memory-safety and
+undefined-behavior defects on exercised paths. They do not prove cryptographic security,
+constant-time behavior, safe key management, or correctness against all inputs.
+
+\subsection{Version Authentication and Crypto-Agility}
+The v7 header helper accepts only the v7 format identifier and rejects older identifiers
+on the v7 parsing path. In an encrypted record, the exact version/header bytes must also
+be supplied as AEAD associated data so that modifying the version invalidates the
+authentication tag. Parsing and authenticating the header are distinct operations.
+
+Strict parsing alone does not prevent replay of a previously valid record if an application
+continues to accept the old format elsewhere. A deployed anti-rollback policy additionally
+needs authenticated policy, trusted monotonic state, and an explicit migration path. The
+v6 compatibility decoder remains a separate legacy path in the current executable.
+
+Crypto-agility means identifying suites and versions explicitly and providing a controlled
+migration mechanism; it is not seamless replacement. A post-quantum KEM can replace or
+augment public-key key establishment, but it is not a drop-in replacement for AES-GCM.
+PQC mechanisms have computational security assumptions, and old records need either a
+compatible reader or explicit re-encryption. No migration policy can restore a key already
+compromised.
+
+\subsection{Endpoints, MPC, and Operational Boundaries}
+If plaintext is displayed, it exists in readable form at the endpoint. Enclaves may reduce
+exposure to some host software but do not eliminate endpoint, physical, firmware, or
+side-channel risks. The proposed trusted MPC backend is not implemented; its security
+would depend on a concrete protocol, corruption threshold, setup, authenticated channels,
+and implementation review.
+
+\subsection{Honest Engineering Claims}
+The prototype demonstrates bytewise Shamir arithmetic and exercises a strict version
+helper. CI builds the executable, runs its tests, and includes sanitizer checks for
+selected execution paths. These results establish only that the tested code built and
+passed those checks in the tested environment. They do not establish production readiness,
+protection from supply-chain attacks, quantum resistance, or a formally verified MPC
+property.
 
 \clearpage
 \section{Proposed v7.0 Paper Outline}
@@ -244,8 +352,8 @@ Abstract and keywords & 1 \\
 
 \subsection*{7. Implementation}
 \begin{itemize}
-    \item Prototype boundary; the current code includes only a 61-bit educational Shamir
-    interpolation demo and interface-level policy/MPC boundaries.
+    \item Prototype boundary; the current code includes bytewise GF(2^8) Shamir arithmetic,
+    a strict version-header helper, and interface-level policy/MPC boundaries.
     \item No production DKG, local share storage, threshold AEAD, or authenticated MPC
     transport is implemented; identify a reviewed protocol before claiming these properties.
     \item Enclave integration as defense in depth, not a perfect isolation guarantee.

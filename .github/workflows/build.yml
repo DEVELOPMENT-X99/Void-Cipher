@@ -30,7 +30,42 @@ jobs:
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
+            ./build/Release/void_cipher.exe --v7-shamir-demo
             ./build/Release/void_cipher.exe
           else
+            ./build/void_cipher --v7-shamir-demo
             ./build/void_cipher
           fi
+
+  sanitizers:
+    name: Ubuntu ASan and UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenSSL development files
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+
+      - name: Configure with sanitizers
+        run: >-
+          cmake -S . -B build-asan
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build sanitized executable
+        run: cmake --build build-asan --config Debug
+
+      # ASan/LSan and UBSan detect classes of memory/undefined-behavior bugs,
+      # not cryptographic flaws or protocol-security properties.
+      - name: Run v7 Shamir and version checks
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: ./build-asan/void_cipher --v7-shamir-demo
+
+      - name: Run full validation under sanitizers
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: ./build-asan/void_cipher

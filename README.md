@@ -1,4 +1,4 @@
-# Void Cipher v7.0: A Sovereign Protocol for Threshold MPC and Algorithmic Agility
+# Void Cipher v7.0: A Prototype for Threshold Cryptography and Crypto-Agility
 
 <div align="center">
 
@@ -6,6 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563eb.svg?style=for-the-badge)](LICENSE)
 [![Language: C++17](https://img.shields.io/badge/C++-17-f97316.svg?style=for-the-badge&logo=cplusplus&logoColor=white)](https://isocpp.org/)
+[![Status: Non-Production Prototype](https://img.shields.io/badge/status-non--production%20prototype-orange.svg?style=for-the-badge)](#security-disclaimer)
 [![Build](https://img.shields.io/github/actions/workflow/status/DEVELOPMENT-X99/Void-Cipher/build.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/DEVELOPMENT-X99/Void-Cipher/actions/workflows/build.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0f172a.svg?style=for-the-badge)](#-build-and-run)
 
@@ -17,8 +18,8 @@
 
 > [!CAUTION]
 > Void Cipher is a **research and education project**, not a reviewed cryptographic library.
-> v7.0 is a **non-production research prototype**; the normal executable remains the v6 AES-256-GCM implementation.
-> Its optional Shamir demo uses a deliberately small 61-bit field and reconstructs a toy secret in-process.
+> v7.0 is a **non-production prototype**; the normal executable remains the v6 AES-256-GCM implementation.
+> Its optional Shamir demo uses GF(2^8) bytewise sharing and reconstructs a test secret in-process.
 > Threshold AEAD/MPC, QKD, PUF, and enclave integrations are not implemented.
 > Neither the existing executable nor the v7 proposal has undergone an independent security audit.
 > Do **not** use this project to protect sensitive or production data.
@@ -50,16 +51,17 @@
 
 ## Abstract
 
-Void Cipher v7.0 is a research prototype for exploring threshold cryptographic
-architecture and algorithm agility. It is not a new block cipher and does not claim
-unconditional security from combining hardware and cryptographic components. Its design
-objective—the **Void Paradigm**—is to minimize where and for how long secrets are exposed.
+Void Cipher v7.0 is a non-production prototype for exploring threshold cryptography and
+crypto-agility. It is not a new block cipher and does not claim unconditional security from
+combining cryptographic and hardware components. Its design objective—the **Void
+Paradigm**—is to minimize where and for how long secrets are exposed.
 
-The prototype includes an educational 3-of-5 Shamir arithmetic demo and interface-only
-MPC and policy-validation boundaries. It does not implement threshold decryption. Shamir
-secret sharing describes how a secret may be distributed; it does not, by itself, perform
-decryption without reconstructing the secret. QKD, PUF-derived secrets, and trusted
-execution environments each have separate assumptions and limits.
+The prototype includes a bytewise Shamir 3-of-5 demonstration over GF(2^8), a strict
+version-header helper, and interface-only MPC and policy-validation boundaries. The demo
+reconstructs its test secret in one process. It does not implement distributed key
+generation or threshold decryption. Shamir sharing does not, by itself, perform decryption
+without reconstructing the secret. QKD, PUF-derived secrets, and trusted execution
+environments each have separate assumptions and limits.
 
 ## The Void Paradigm: Zero-RAM Policy
 
@@ -69,12 +71,11 @@ in a single server's RAM. Instead, parties evaluate the selected operation over 
 shares using a concrete MPC protocol.
 
 This property is not provided by Shamir sharing alone. A service that collects three
-shares and interpolates them has reconstructed the key. The optional demo deliberately
-interpolates a **toy 61-bit secret in one process** to test the arithmetic; it is not an
-MPC implementation and demonstrates why sharing alone does not establish a Zero-RAM
-decryption property. A production setup must also avoid a central dealer learning the
-complete key; distributed key generation or an explicitly trusted provisioning process is
-required.
+shares and interpolates them has reconstructed the key. The optional demo interpolates a
+test byte string in one process to validate the arithmetic; it is not an MPC implementation
+and does not establish a Zero-RAM decryption property. A production setup must also avoid
+a central dealer learning the complete key; distributed key generation or an explicitly
+trusted provisioning process is required.
 
 Plaintext must become readable somewhere if a user is to read it. An enclave may reduce
 exposure to host software, but cannot guarantee protection from all endpoint, hardware,
@@ -85,16 +86,24 @@ exposure rather than claiming that plaintext never exists.
 
 ### Shamir 3-of-5
 
-Let \(K\) be an element of a finite field \(\mathbb{F}_q\), where \(q > 2^{256}\) for a
-256-bit key representation. Choose independent uniform coefficients
-\(a_1,a_2 \leftarrow \mathbb{F}_q\) and define
-\(f(x)=K+a_1x+a_2x^2 \pmod q\). Party \(i\) receives \(S_i=(i,f(i))\) for
-\(i \in \{1,2,3,4,5\}\). Any three shares recover \(K=f(0)\); any two or fewer reveal no
+For each secret byte \(s\), use the AES irreducible polynomial
+\(x^8+x^4+x^3+x+1\) to define GF(2^8). Choose independent uniform
+\(a_1,a_2 \in \mathrm{GF}(2^8)\) and define
+\(f(x)=s+a_1x+a_2x^2\). Party \(i\) receives the corresponding byte evaluation
+\(S_i=(i,f(i))\), for \(i \in \{1,2,3,4,5\}\). Repeat independently for each byte.
+Any three shares interpolate the secret byte \(f(0)=s\); any two or fewer reveal no
 information in the ideal Shamir model.
 
+The implementation is an educational example, not an audited key-sharing library. Shares
+are unauthenticated by this construction; deployments need authenticated transport and
+protections against malicious share modification.
+
 The 3-of-5 reconstruction threshold does **not** specify the MPC corruption threshold.
-The latter depends on the selected MPC protocol, its adversary model, and its network and
-setup assumptions. The prototype has no selected or implemented MPC backend.
+The intended sharing property protects the secret from up to two independently compromised
+share holders, assuming the shares were generated and stored separately. The repository
+does not currently distribute shares or enforce this property in a service. A real system
+also relies on a correctly selected MPC backend, its corruption threshold, and the integrity
+of its setup and implementation; no such backend is implemented here.
 
 ### MPC, PUF, and QKD
 
@@ -113,11 +122,15 @@ setup assumptions. The prototype has no selected or implemented MPC backend.
 
 ### Algorithmic agility
 
-Records and signed policies carry suite and epoch identifiers. A policy verifier checks
-the signature, while a rollback-resistant anchor stores minimum accepted policy and key
-epochs. Older suites or epochs are rejected unless a separately authorized migration
-procedure permits them. Agility enables controlled migration; it cannot recover data
-whose keys are already compromised or prove that a replacement primitive is secure.
+The v7 helper strictly accepts the v7 format identifier and rejects older versions. The
+version byte must also be authenticated as AEAD associated data; parsing alone cannot
+authenticate a record or prevent replay of an old, otherwise valid record. Production
+rollback resistance requires authenticated policy and rollback-resistant state.
+
+Agility can enable migration to a new suite, including a future post-quantum key
+encapsulation mechanism (KEM), but a KEM is not a drop-in replacement for AES-GCM.
+PQC mechanisms retain computational assumptions. Existing records need a compatible
+reader or explicit migration/re-encryption; backward compatibility is not automatic.
 
 ### Intended architecture pipeline (not implemented)
 
@@ -154,16 +167,17 @@ flowchart LR
 
 | Component | Intended protection | Main assumptions and limits |
 |---|---|---|
-| Shamir sharing | Hides a secret from fewer than the reconstruction threshold of shares | Correct share generation and storage; reconstruction reveals the secret |
+| Shamir sharing | Hides a secret from fewer than the reconstruction threshold of shares | Correct independent randomness and separate storage; reconstruction reveals the secret |
 | MPC | Computes a function over distributed inputs under a chosen protocol | Security depends on its corruption threshold, adversary model, setup, and implementation |
 | QKD | Establishes shared key material under a physical model | Requires an authenticated classical channel and trusted device assumptions |
 | PUF / fuzzy extractor | Derives a repeatable device-bound secret | Entropy, helper-data leakage, tamper, and side-channel properties must be evaluated |
 | SGX / TrustZone | May reduce exposure to some host software | Not assumed immune to side channels, hardware flaws, or endpoint compromise |
 
-The proposal does not claim protection against an attacker who controls an authorized
-endpoint while plaintext is displayed. It also does not claim unconditional security or
-general architectural superiority. Those claims would require a concrete protocol, formal
-analysis, and comparative evidence.
+The intended Shamir property limits disclosure from fewer than three isolated shares; it
+does not currently protect this executable against server compromise because no distributed
+service is implemented. No claim is made that the prototype protects against supply-chain
+attacks, endpoint compromise, or quantum attacks on its underlying primitives. The endpoint
+and the MPC backend remain trusted components in the proposed architecture.
 
 ---
 
@@ -361,11 +375,16 @@ The executable runs its checks before the smoke-test stage:
 | AES-256-GCM known-answer tests | Verify empty and non-empty messages against fixed NIST test vectors |
 | Wrong-key rejection | Verify authenticated decryption rejects an incorrect key |
 | Legacy v5 decryption | Verify backward compatibility for existing records |
+| v7 Shamir reconstruction | Check every 3-of-5 quorum over GF(2^8), plus field arithmetic and malformed-share rejection |
+| v7 version helper | Reject non-v7 headers and check version inclusion in the associated-data helper |
 | 1 MiB round trip | Exercise a larger input and report elapsed time |
 | AEAD comparison | Compare the legacy v5 construction and Windows CNG algorithms |
 
 The CI workflow builds and executes the validation binary on
-**Ubuntu and Windows**.
+**Ubuntu and Windows**, and runs the Linux build under AddressSanitizer, LeakSanitizer,
+and UndefinedBehaviorSanitizer. These sanitizers detect only certain memory and
+undefined-behavior defects on exercised paths; they do not detect cryptographic flaws or
+prove protocol security.
 
 ---
 
@@ -430,17 +449,26 @@ an insecure pseudo-random source.
 .\build\Release\void_cipher.exe --v7-shamir-demo
 ```
 
-The demo uses a 61-bit prime field, checks interpolation of a toy secret from three shares,
-and deliberately reconstructs that secret in-process. It is neither a cryptographic key
-splitter nor an MPC/decryption demonstration.
+**Linux**
+
+```bash
+./build/void_cipher --v7-shamir-demo
+```
+
+The demo shares each test byte over GF(2^8), checks all ten 3-of-5 interpolation quorums,
+checks the field multiplication vector and rejects duplicate share indices and v6 headers.
+It deliberately reconstructs the test secret in-process. The header helper demonstrates
+strict version selection and constructs a version-bound AAD value; it is not connected to a
+v7 AEAD operation. The demo is not an MPC/decryption demonstration or an audited
+key-sharing implementation.
 
 ## v7 Research Status
 
-The source contains an educational 61-bit Shamir arithmetic demo and research interfaces
-for v7 policy checks and MPC integration. No production-size Shamir implementation,
-distributed key generation, MPC network protocol, threshold AEAD, QKD, PUF, secure-enclave,
-or rollback-resistant storage implementation is provided. The v6 AES-256-GCM path remains
-the only executable encryption path.
+The source contains an educational GF(2^8) Shamir demonstration, a strict v7 version-header
+helper, and interfaces for policy checks and MPC integration. No distributed key
+generation, MPC network protocol, threshold AEAD, QKD, PUF, secure-enclave, or
+rollback-resistant storage implementation is provided. The v6 AES-256-GCM path remains the
+only executable encryption path.
 
 Before describing v7 as implemented, the project must select a concrete MPC construction,
 define and analyze its threat model, implement distributed key setup and authenticated
