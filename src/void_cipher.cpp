@@ -1149,7 +1149,344 @@ void run_test_vectors() {
     secure_clear(hmac_result);
 }
 
+namespace void_cipher {
+namespace v7 {
+
+using Bytes = std::vector<uint8_t>;
+using SessionId = std::array<uint8_t, 16>;
+
+struct PartyId {
+    uint8_t value;
+};
+
+struct CipherRecord {
+    uint32_t suite_id;
+    uint64_t policy_epoch;
+    uint64_t key_epoch;
+    Bytes nonce;
+    Bytes ciphertext;
+    Bytes tag;
+};
+
+struct SignedSuitePolicy {
+    uint64_t policy_epoch;
+    uint64_t minimum_record_policy_epoch;
+    uint64_t minimum_key_epoch;
+    std::vector<uint32_t> allowed_suites;
+    Bytes signed_encoding;
+    Bytes signature;
+};
+
+struct AuthorizedRecipient {
+    Bytes identity;
+};
+
+struct SealedPlaintext {
+    // The MPC result is sealed to the authorized recipient, not returned as plaintext.
+    Bytes recipient_ciphertext;
+};
+
+struct MpcMessage {
+    PartyId sender;
+    Bytes authenticated_payload;
+};
+
+// Educational arithmetic only: this 61-bit field is far too small for keys.
+constexpr uint64_t kDemoFieldPrime = (uint64_t{1} << 61) - 1;
+
+struct DemoShare {
+    uint64_t x;
+    uint64_t y;
+};
+
+inline uint64_t demo_field_add(uint64_t a, uint64_t b) {
+    const uint64_t sum = a + b;
+    return sum >= kDemoFieldPrime ? sum - kDemoFieldPrime : sum;
+}
+
+inline uint64_t demo_field_sub(uint64_t a, uint64_t b) {
+    return a >= b ? a - b : kDemoFieldPrime - (b - a);
+}
+
+inline uint64_t demo_field_mul(uint64_t a, uint64_t b) {
+    uint64_t result = 0;
+    while (b != 0) {
+        if ((b & 1U) != 0)
+            result = demo_field_add(result, a);
+        a = demo_field_add(a, a);
+        b >>= 1U;
+    }
+    return result;
+}
+
+inline uint64_t demo_field_pow(uint64_t base, uint64_t exponent) {
+    uint64_t result = 1;
+    while (exponent != 0) {
+        if ((exponent & 1U) != 0)
+            result = demo_field_mul(result, base);
+        base = demo_field_mul(base, base);
+        exponent >>= 1U;
+    }
+    return result;
+}
+
+inline uint64_t demo_random_field_element() {
+    const uint64_t limit =
+        std::numeric_limits<uint64_t>::max() -
+        (std::numeric_limits<uint64_t>::max() % kDemoFieldPrime);
+    uint64_t candidate = 0;
+    do {
+        if (!secure_random(
+                reinterpret_cast<uint8_t*>(&candidate), sizeof(candidate)))
+            throw std::runtime_error("OS secure random generator failed.");
+    } while (candidate >= limit);
+    return candidate % kDemoFieldPrime;
+}
+
+inline std::array<DemoShare, 5> demo_shamir_split(uint64_t secret) {
+    if (secret >= kDemoFieldPrime)
+        throw std::invalid_argument("Demo secret is outside the field.");
+
+    const uint64_t a1 = demo_random_field_element();
+    const uint64_t a2 = demo_random_field_element();
+    std::array<DemoShare, 5> shares{};
+    for (uint64_t i = 1; i <= shares.size(); ++i) {
+        const uint64_t x = i;
+        const uint64_t x_squared = demo_field_mul(x, x);
+        const uint64_t y = demo_field_add(
+            secret,
+            demo_field_add(
+                demo_field_mul(a1, x),
+                demo_field_mul(a2, x_squared)));
+        shares[static_cast<size_t>(i - 1)] = {x, y};
+    }
+    return shares;
+}
+
+inline uint64_t demo_shamir_reconstruct(
+    const std::array<DemoShare, 3>& shares)
+{
+    uint64_t secret = 0;
+    for (size_t i = 0; i < shares.size(); ++i) {
+        if (shares[i].x == 0 || shares[i].x >= kDemoFieldPrime ||
+            shares[i].y >= kDemoFieldPrime)
+            throw std::invalid_argument("Invalid demo share.");
+
+        uint64_t numerator = 1;
+        uint64_t denominator = 1;
+        for (size_t j = 0; j < shares.size(); ++j) {
+            if (i == j)
+                continue;
+            if (shares[i].x == shares[j].x)
+                throw std::invalid_argument("Duplicate demo share index.");
+
+            numerator = demo_field_mul(
+                numerator,
+                demo_field_sub(0, shares[j].x));
+            denominator = demo_field_mul(
+                denominator,
+                demo_field_sub(shares[i].x, shares[j].x));
+        }
+
+        const uint64_t inverse = demo_field_pow(
+            denominator, kDemoFieldPrime - 2);
+        const uint64_t lagrange = demo_field_mul(numerator, inverse);
+        secret = demo_field_add(
+            secret, demo_field_mul(shares[i].y, lagrange));
+    }
+    return secret;
+}
+
+inline int run_shamir_demo() {
+    constexpr uint64_t demo_secret = 0x123456789abcdefULL;
+    const std::array<DemoShare, 5> all_shares =
+        demo_shamir_split(demo_secret);
+    for (size_t a = 0; a < all_shares.size(); ++a) {
+        for (size_t b = a + 1; b < all_shares.size(); ++b) {
+            for (size_t c = b + 1; c < all_shares.size(); ++c) {
+                const std::array<DemoShare, 3> quorum = {
+                    all_shares[a], all_shares[b], all_shares[c]
+                };
+                if (demo_shamir_reconstruct(quorum) != demo_secret)
+                    throw std::runtime_error("Shamir 3-of-5 demo failed.");
+            }
+        }
+    }
+
+    std::cout
+        << "[PASS] v7 educational Shamir 3-of-5 demo "
+        << "(61-bit field; not cryptographic key protection)\n";
+    return 0;
+}
+
+class PolicyVerifier {
+public:
+    virtual bool verify(const SignedSuitePolicy& policy) const = 0;
+    virtual ~PolicyVerifier() = default;
+};
+
+class RollbackResistantAnchor {
+public:
+    virtual uint64_t minimum_policy_epoch() const = 0;
+    virtual uint64_t minimum_key_epoch() const = 0;
+    virtual ~RollbackResistantAnchor() = default;
+};
+
+inline bool suite_is_allowed(
+    const SignedSuitePolicy& policy,
+    uint32_t suite_id)
+{
+    return std::find(
+        policy.allowed_suites.begin(),
+        policy.allowed_suites.end(),
+        suite_id) != policy.allowed_suites.end();
+}
+
+inline void validate_record_policy(
+    const CipherRecord& record,
+    const SignedSuitePolicy& policy,
+    const PolicyVerifier& verifier,
+    const RollbackResistantAnchor& anchor)
+{
+    if (!verifier.verify(policy))
+        throw std::runtime_error("Invalid suite policy signature.");
+
+    if (policy.policy_epoch < anchor.minimum_policy_epoch())
+        throw std::runtime_error("Signed policy rollback rejected.");
+
+    if (record.policy_epoch < anchor.minimum_policy_epoch() ||
+        record.policy_epoch < policy.minimum_record_policy_epoch ||
+        record.policy_epoch > policy.policy_epoch)
+        throw std::runtime_error("Record policy epoch is not accepted.");
+
+    if (record.key_epoch < anchor.minimum_key_epoch() ||
+        record.key_epoch < policy.minimum_key_epoch)
+        throw std::runtime_error("Record key epoch rollback rejected.");
+
+    if (!suite_is_allowed(policy, record.suite_id))
+        throw std::runtime_error("Cipher suite is not allowed by policy.");
+}
+
+class MpcTransport {
+public:
+    // A concrete implementation must authenticate, session-bind, and protect
+    // messages. The coordinator must not receive raw shares.
+    virtual void broadcast(const SessionId& session, const MpcMessage& message) = 0;
+    virtual MpcMessage receive(
+        const SessionId& session,
+        PartyId expected_sender) = 0;
+    virtual ~MpcTransport() = default;
+};
+
+class DistributedKeyGeneration {
+public:
+    // The protocol distributes shares without giving the complete key to a
+    // coordinator. A concrete DKG and its corruption threshold are unspecified.
+    virtual void run_3_of_5(
+        const SessionId& session,
+        MpcTransport& transport) = 0;
+    virtual ~DistributedKeyGeneration() = default;
+};
+
+class ThresholdStore {
+public:
+    // This directory stores no shares itself; shares remain with their parties.
+    virtual void initialize_with_dkg(
+        DistributedKeyGeneration& dkg,
+        MpcTransport& transport) = 0;
+    virtual bool is_registered(PartyId party) const = 0;
+    virtual ~ThresholdStore() = default;
+};
+
+class ThresholdAeadBackend {
+public:
+    // Implement using a reviewed MPC protocol. It must authenticate before
+    // releasing a result and bind that result to the authorized recipient.
+    // This interface alone does not provide or prove those properties.
+    virtual SealedPlaintext evaluate_decrypt(
+        const SessionId& session,
+        const CipherRecord& record,
+        const AuthorizedRecipient& recipient,
+        const std::array<PartyId, 3>& quorum,
+        MpcTransport& transport) = 0;
+    virtual ~ThresholdAeadBackend() = default;
+};
+
+class ThresholdAeadMpc {
+public:
+    ThresholdAeadMpc(
+        ThresholdStore& store,
+        ThresholdAeadBackend& backend,
+        MpcTransport& transport,
+        const PolicyVerifier& verifier,
+        const RollbackResistantAnchor& anchor)
+        : store_(store),
+          backend_(backend),
+          transport_(transport),
+          verifier_(verifier),
+          anchor_(anchor) {}
+
+    SealedPlaintext decrypt(
+        const SessionId& session,
+        const CipherRecord& record,
+        const SignedSuitePolicy& policy,
+        const AuthorizedRecipient& recipient,
+        const std::array<PartyId, 3>& quorum)
+    {
+        validate_record_policy(record, policy, verifier_, anchor_);
+
+        for (size_t i = 0; i < quorum.size(); ++i) {
+            if (quorum[i].value < 1 || quorum[i].value > 5 ||
+                !store_.is_registered(quorum[i]))
+                throw std::runtime_error("Invalid MPC participant.");
+
+            for (size_t j = 0; j < i; ++j) {
+                if (quorum[i].value == quorum[j].value)
+                    throw std::runtime_error("Duplicate MPC participant.");
+            }
+        }
+
+        // No key or share is returned to this coordinator.
+        return backend_.evaluate_decrypt(
+            session, record, recipient, quorum, transport_);
+    }
+
+private:
+    ThresholdStore& store_;
+    ThresholdAeadBackend& backend_;
+    MpcTransport& transport_;
+    const PolicyVerifier& verifier_;
+    const RollbackResistantAnchor& anchor_;
+};
+
+// Production Shamir 3-of-5 specification:
+//   Choose K, a1, a2 in a finite field F_q, with q > 2^256.
+//   f(x) = K + a1*x + a2*x^2 mod q.
+//   Give party i the share (i, f(i)), for i = 1..5.
+//   Any three shares interpolate f(0)=K; any two reveal no information
+//   in the ideal Shamir model. The executable demo above deliberately uses
+//   only a 61-bit field and is not suitable for protecting keys or data.
+//
+// Do not implement this with ordinary integer arithmetic. A real implementation
+// needs reviewed field operations, canonical encoding, unbiased randomness,
+// side-channel analysis, and tests. A central dealer that sees K and all shares
+// violates the no-single-party-key objective; use a reviewed DKG protocol.
+//
+// SGX/TrustZone, PUF, QKD, and SecureBuffer integrations are not implemented.
+// Enclaves can reduce some exposure but do not eliminate endpoint or hardware risk.
+
+} // namespace v7
+} // namespace void_cipher
+
 int main(int argc, char* argv[]) {
+    if (argc == 2 && std::string(argv[1]) == "--v7-shamir-demo") {
+        try {
+            return void_cipher::v7::run_shamir_demo();
+        } catch (const std::exception& e) {
+            std::cerr << "[V7 DEMO FAIL] " << e.what() << "\n";
+            return 1;
+        }
+    }
 #if defined(_WIN32)
     if (argc > 1) {
         try {
