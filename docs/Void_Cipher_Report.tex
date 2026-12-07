@@ -155,9 +155,10 @@ repository currently provides threshold decryption or protection from server com
 The target threat model assumes that a key is split among five independently administered
 parties and that at most two shares are exposed. A real deployment would additionally need
 to specify the MPC adversary model, authenticated communication, setup assumptions,
-endpoint trust, recovery, and policy storage. Compromise of three shares crosses the
-Shamir threshold. Compromise of the trusted endpoint or MPC implementation is outside the
-sharing theorem.
+endpoint trust, recovery, and policy storage. The threat model assumes the client endpoint
+and operating system are not controlled by the adversary during decryption. Compromise of
+three shares crosses the Shamir threshold. Compromise of the trusted endpoint or MPC
+implementation is outside the sharing theorem.
 
 \subsection{Shamir 3-of-5: Bytewise GF(2^8)}
 Let \(\mathbb{F}_{2^8}\) be the finite field defined by the irreducible polynomial
@@ -241,11 +242,28 @@ side-channel risks. The proposed trusted MPC backend is not implemented; its sec
 would depend on a concrete protocol, corruption threshold, setup, authenticated channels,
 and implementation review.
 
+A root adversary on the v6 client can inspect the process while decryption is in progress
+and may capture the caller-held AES key, plaintext buffers, or provider state from RAM.
+The \texttt{secure\_clear} routines apply only to the exact buffers passed to them; they
+cannot prevent live memory scraping or prove erasure of copies, registers, allocator
+remnants, or provider-internal state. Accordingly, ``Zero-RAM'' is used only as a
+future architectural objective to minimize key exposure and avoid centralized key
+reconstruction. It does not mean zero memory use and does not protect a root-compromised
+endpoint.
+
+The C++ \texttt{IThresholdMPC} interface defines a future contract, not an implementation.
+Its \texttt{UnimplementedThresholdMPC} stub fails closed with an exception, and a build
+that defines \texttt{VOID\_CIPHER\_PRODUCTION\_BUILD} is rejected at compile time until
+the stub is replaced. This guard prevents accidental claims of a configured backend; it
+does not validate a replacement implementation.
+
 \subsection{Honest Engineering Claims}
 The prototype demonstrates bytewise Shamir arithmetic and exercises a strict version
 helper. CI builds the executable, runs its tests, and includes sanitizer checks for
 selected execution paths. These results establish only that the tested code built and
-passed those checks in the tested environment. They do not establish production readiness,
+passed those checks in the tested environment, including all ten 3-of-5 interpolation
+quorums and malformed-share cases under ASan/LSan/UBSan in CI. Sanitizers detect only
+certain memory defects on exercised paths. They do not establish production readiness,
 protection from supply-chain attacks, quantum resistance, or a formally verified MPC
 property.
 
