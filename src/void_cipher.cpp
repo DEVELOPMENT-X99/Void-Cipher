@@ -1358,6 +1358,46 @@ inline int run_shamir_demo() {
     if (!duplicate_rejected)
         throw std::runtime_error("Duplicate Shamir shares were accepted.");
 
+    const auto require_invalid_shares_rejected =
+        [](const std::array<ShamirShare, 3>& invalid_shares) {
+            bool rejected = false;
+            try {
+                Bytes ignored = shamir_reconstruct_3_of_5(invalid_shares);
+                secure_clear(ignored);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            if (!rejected)
+                throw std::runtime_error("Malformed Shamir shares were accepted.");
+        };
+
+    std::array<ShamirShare, 3> zero_index_quorum = {
+        all_shares[0], all_shares[1], all_shares[2]
+    };
+    zero_index_quorum[0].x = 0;
+    require_invalid_shares_rejected(zero_index_quorum);
+
+    std::array<ShamirShare, 3> out_of_range_quorum = {
+        all_shares[0], all_shares[1], all_shares[2]
+    };
+    out_of_range_quorum[0].x = 6;
+    require_invalid_shares_rejected(out_of_range_quorum);
+
+    std::array<ShamirShare, 3> mismatched_length_quorum = {
+        all_shares[0], all_shares[1], all_shares[2]
+    };
+    mismatched_length_quorum[0].y.pop_back();
+    require_invalid_shares_rejected(mismatched_length_quorum);
+
+    bool empty_secret_rejected = false;
+    try {
+        shamir_split_3_of_5({});
+    } catch (const std::invalid_argument&) {
+        empty_secret_rejected = true;
+    }
+    if (!empty_secret_rejected)
+        throw std::runtime_error("Empty Shamir secret was accepted.");
+
     const Bytes v7_header = {kV7FormatVersion};
     if (parse_v7_header(v7_header) != kV7FormatVersion)
         throw std::runtime_error("v7 header parsing failed.");
@@ -1461,25 +1501,45 @@ public:
     virtual ~ThresholdStore() = default;
 };
 
-class ThresholdAeadBackend {
+#if defined(VOID_CIPHER_PRODUCTION_BUILD)
+#error "The unimplemented v7 MPC backend must not be used in a production build."
+#endif
+
+class IThresholdMPC {
 public:
-    // Implement using a reviewed MPC protocol. It must authenticate before
-    // releasing a result and bind that result to the authorized recipient.
-    // This interface alone does not provide or prove those properties.
+    // Contract: parties keep shares local; the coordinator never receives a
+    // full key or raw shares. The concrete protocol must define its corruption
+    // threshold, authenticate the record before output, and bind output to the
+    // recipient. This interface itself enforces none of those guarantees.
     virtual SealedPlaintext evaluate_decrypt(
         const SessionId& session,
         const CipherRecord& record,
         const AuthorizedRecipient& recipient,
         const std::array<PartyId, 3>& quorum,
         MpcTransport& transport) = 0;
-    virtual ~ThresholdAeadBackend() = default;
+    virtual ~IThresholdMPC() = default;
+};
+
+// This is an explicit fail-closed stub, not an MPC implementation.
+class UnimplementedThresholdMPC final : public IThresholdMPC {
+public:
+    SealedPlaintext evaluate_decrypt(
+        const SessionId&,
+        const CipherRecord&,
+        const AuthorizedRecipient&,
+        const std::array<PartyId, 3>&,
+        MpcTransport&) override
+    {
+        throw std::logic_error(
+            "No verified threshold-AEAD backend is configured; refusing decryption.");
+    }
 };
 
 class ThresholdAeadMpc {
 public:
     ThresholdAeadMpc(
         ThresholdStore& store,
-        ThresholdAeadBackend& backend,
+        IThresholdMPC& backend,
         MpcTransport& transport,
         const PolicyVerifier& verifier,
         const RollbackResistantAnchor& anchor)
@@ -1516,7 +1576,7 @@ public:
 
 private:
     ThresholdStore& store_;
-    ThresholdAeadBackend& backend_;
+    IThresholdMPC& backend_;
     MpcTransport& transport_;
     const PolicyVerifier& verifier_;
     const RollbackResistantAnchor& anchor_;

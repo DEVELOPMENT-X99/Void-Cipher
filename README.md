@@ -82,6 +82,17 @@ exposure to host software, but cannot guarantee protection from all endpoint, ha
 firmware, or side-channel attacks. The design therefore minimizes and documents plaintext
 exposure rather than claiming that plaintext never exists.
 
+### Endpoint and root-access boundary
+
+The threat model assumes that the client endpoint and its operating system are trusted
+during decryption. A root adversary who can inspect the v6 process may scrape the
+caller-held AES key, plaintext buffers, or provider state from RAM. The `secure_clear`
+helpers are best-effort erasure for the specific buffers passed to them; they cannot stop
+live memory capture or guarantee removal of copies, registers, or provider-internal state.
+The proposed “Zero-RAM” goal means minimizing key exposure and avoiding centralized key
+reconstruction in a future MPC implementation, not eliminating RAM or resisting a root
+adversary at the endpoint.
+
 ## Cryptographic Architecture
 
 ### Shamir 3-of-5
@@ -177,7 +188,10 @@ The intended Shamir property limits disclosure from fewer than three isolated sh
 does not currently protect this executable against server compromise because no distributed
 service is implemented. No claim is made that the prototype protects against supply-chain
 attacks, endpoint compromise, or quantum attacks on its underlying primitives. The endpoint
-and the MPC backend remain trusted components in the proposed architecture.
+and the future MPC backend remain trusted components in the proposed architecture.
+`IThresholdMPC` is only a contract; `UnimplementedThresholdMPC` fails closed by throwing,
+and defining `VOID_CIPHER_PRODUCTION_BUILD` intentionally fails compilation until that
+stub is replaced with a reviewed implementation.
 
 ---
 
@@ -375,7 +389,7 @@ The executable runs its checks before the smoke-test stage:
 | AES-256-GCM known-answer tests | Verify empty and non-empty messages against fixed NIST test vectors |
 | Wrong-key rejection | Verify authenticated decryption rejects an incorrect key |
 | Legacy v5 decryption | Verify backward compatibility for existing records |
-| v7 Shamir reconstruction | Check every 3-of-5 quorum over GF(2^8), plus field arithmetic and malformed-share rejection |
+| v7 Shamir reconstruction | Check every 3-of-5 quorum over GF(2^8), field arithmetic, and malformed-share rejection |
 | v7 version helper | Reject non-v7 headers and check version inclusion in the associated-data helper |
 | 1 MiB round trip | Exercise a larger input and report elapsed time |
 | AEAD comparison | Compare the legacy v5 construction and Windows CNG algorithms |
@@ -456,7 +470,8 @@ an insecure pseudo-random source.
 ```
 
 The demo shares each test byte over GF(2^8), checks all ten 3-of-5 interpolation quorums,
-checks the field multiplication vector and rejects duplicate share indices and v6 headers.
+checks the field multiplication vector, and rejects duplicate/out-of-range share indices,
+mismatched share lengths, empty secrets, and v6 headers.
 It deliberately reconstructs the test secret in-process. The header helper demonstrates
 strict version selection and constructs a version-bound AAD value; it is not connected to a
 v7 AEAD operation. The demo is not an MPC/decryption demonstration or an audited
@@ -465,7 +480,8 @@ key-sharing implementation.
 ## v7 Research Status
 
 The source contains an educational GF(2^8) Shamir demonstration, a strict v7 version-header
-helper, and interfaces for policy checks and MPC integration. No distributed key
+helper, policy interfaces, and an `IThresholdMPC` contract with a fail-closed unimplemented
+stub. No distributed key
 generation, MPC network protocol, threshold AEAD, QKD, PUF, secure-enclave, or
 rollback-resistant storage implementation is provided. The v6 AES-256-GCM path remains the
 only executable encryption path.
