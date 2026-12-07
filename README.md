@@ -1,4 +1,4 @@
-# Void Cipher v6
+# Void Cipher v7.0: A Sovereign Protocol for Threshold MPC and Algorithmic Agility
 
 <div align="center">
 
@@ -17,8 +17,11 @@
 
 > [!CAUTION]
 > Void Cipher is a **research and education project**, not a reviewed cryptographic library.
-> The current AES-256-GCM provider integration and the legacy v5 decryption path have not undergone an independent security audit.
-> Do **not** use it to protect sensitive or production data.
+> v7.0 is a **non-production research prototype**; the normal executable remains the v6 AES-256-GCM implementation.
+> Its optional Shamir demo uses a deliberately small 61-bit field and reconstructs a toy secret in-process.
+> Threshold AEAD/MPC, QKD, PUF, and enclave integrations are not implemented.
+> Neither the existing executable nor the v7 proposal has undergone an independent security audit.
+> Do **not** use this project to protect sensitive or production data.
 > For production use, prefer a vetted library with a maintained API, secure key management, and independent review.
 
 ---
@@ -26,6 +29,10 @@
 ## Table of Contents
 
 - [Why Void Cipher?](#why-void-cipher)
+- [Abstract](#abstract)
+- [The Void Paradigm](#the-void-paradigm-zero-ram-policy)
+- [Cryptographic Architecture](#cryptographic-architecture)
+- [Security Model and Threat Assumptions](#security-model--threat-assumptions)
 - [Current v6 Encryption](#current-v6-encryption)
 - [Encryption Format](#encryption-format)
 - [Cryptographic Pipeline](#cryptographic-pipeline)
@@ -34,9 +41,129 @@
 - [Validation and Testing](#validation-and-testing)
 - [AEAD Performance Comparison](#aead-performance-comparison)
 - [Build and Run](#build-and-run)
+- [v7 Research Status](#v7-research-status)
 - [Repository Map](#repository-map)
 - [Cite This Work](#cite-this-work)
 - [License](#license)
+
+---
+
+## Abstract
+
+Void Cipher v7.0 is a research prototype for exploring threshold cryptographic
+architecture and algorithm agility. It is not a new block cipher and does not claim
+unconditional security from combining hardware and cryptographic components. Its design
+objective—the **Void Paradigm**—is to minimize where and for how long secrets are exposed.
+
+The prototype includes an educational 3-of-5 Shamir arithmetic demo and interface-only
+MPC and policy-validation boundaries. It does not implement threshold decryption. Shamir
+secret sharing describes how a secret may be distributed; it does not, by itself, perform
+decryption without reconstructing the secret. QKD, PUF-derived secrets, and trusted
+execution environments each have separate assumptions and limits.
+
+## The Void Paradigm: Zero-RAM Policy
+
+“Zero-RAM” is an architectural target, not a literal claim that sensitive computation uses
+no memory. During threshold decryption, the full long-term key should not be reconstructed
+in a single server's RAM. Instead, parties evaluate the selected operation over their
+shares using a concrete MPC protocol.
+
+This property is not provided by Shamir sharing alone. A service that collects three
+shares and interpolates them has reconstructed the key. The optional demo deliberately
+interpolates a **toy 61-bit secret in one process** to test the arithmetic; it is not an
+MPC implementation and demonstrates why sharing alone does not establish a Zero-RAM
+decryption property. A production setup must also avoid a central dealer learning the
+complete key; distributed key generation or an explicitly trusted provisioning process is
+required.
+
+Plaintext must become readable somewhere if a user is to read it. An enclave may reduce
+exposure to host software, but cannot guarantee protection from all endpoint, hardware,
+firmware, or side-channel attacks. The design therefore minimizes and documents plaintext
+exposure rather than claiming that plaintext never exists.
+
+## Cryptographic Architecture
+
+### Shamir 3-of-5
+
+Let \(K\) be an element of a finite field \(\mathbb{F}_q\), where \(q > 2^{256}\) for a
+256-bit key representation. Choose independent uniform coefficients
+\(a_1,a_2 \leftarrow \mathbb{F}_q\) and define
+\(f(x)=K+a_1x+a_2x^2 \pmod q\). Party \(i\) receives \(S_i=(i,f(i))\) for
+\(i \in \{1,2,3,4,5\}\). Any three shares recover \(K=f(0)\); any two or fewer reveal no
+information in the ideal Shamir model.
+
+The 3-of-5 reconstruction threshold does **not** specify the MPC corruption threshold.
+The latter depends on the selected MPC protocol, its adversary model, and its network and
+setup assumptions. The prototype has no selected or implemented MPC backend.
+
+### MPC, PUF, and QKD
+
+- **MPC** is intended to evaluate cryptographic operations on distributed inputs without
+  revealing the key to one coordinator. A conventional AEAD implementation does not become
+  threshold-safe simply because its key is stored as Shamir shares.
+- **PUF and fuzzy extractor:** a fuzzy extractor may derive a repeatable device-bound
+  secret from noisy PUF measurements. Helper-data leakage, entropy, reliability, tamper
+  resistance, and side channels require analysis. Raw PUF output is not treated as a
+  general-purpose key.
+- **QKD** may establish shared key material under a defined physical and device model. It
+  requires an authenticated classical channel and does not protect endpoints, plaintext
+  after decryption, or availability.
+- **SGX or TrustZone** may reduce exposure to some host software; neither is assumed
+  immune to side channels, hardware flaws, firmware compromise, or endpoint attacks.
+
+### Algorithmic agility
+
+Records and signed policies carry suite and epoch identifiers. A policy verifier checks
+the signature, while a rollback-resistant anchor stores minimum accepted policy and key
+epochs. Older suites or epochs are rejected unless a separately authorized migration
+procedure permits them. Agility enables controlled migration; it cannot recover data
+whose keys are already compromised or prove that a replacement primitive is secure.
+
+### Intended architecture pipeline (not implemented)
+
+The following diagram describes the target protocol boundary. The v7 code does not yet
+implement networked MPC, distributed key generation, or threshold AEAD; the only runnable
+v7 path is the small-field Shamir arithmetic demo described below.
+
+```mermaid
+flowchart LR
+    C[Ciphertext + signed policy] --> V[Policy and epoch checks]
+    V --> R[Coordinator relays authenticated MPC messages]
+    subgraph N[Five independent parties; each stores only its local share]
+        N1[Node 1]
+        N2[Node 2]
+        N3[Node 3]
+        N4[Node 4]
+        N5[Node 5]
+    end
+    R --> N1
+    R --> N2
+    R --> N3
+    R --> N4
+    R --> N5
+    N1 --> Q[Selected quorum of at least 3]
+    N2 --> Q
+    N3 --> Q
+    N4 --> Q
+    N5 --> Q
+    Q --> M[MPC evaluates authenticated decryption without reconstructing the key]
+    M --> O[Result sealed to authorized endpoint]
+```
+
+## Security Model & Threat Assumptions
+
+| Component | Intended protection | Main assumptions and limits |
+|---|---|---|
+| Shamir sharing | Hides a secret from fewer than the reconstruction threshold of shares | Correct share generation and storage; reconstruction reveals the secret |
+| MPC | Computes a function over distributed inputs under a chosen protocol | Security depends on its corruption threshold, adversary model, setup, and implementation |
+| QKD | Establishes shared key material under a physical model | Requires an authenticated classical channel and trusted device assumptions |
+| PUF / fuzzy extractor | Derives a repeatable device-bound secret | Entropy, helper-data leakage, tamper, and side-channel properties must be evaluated |
+| SGX / TrustZone | May reduce exposure to some host software | Not assumed immune to side channels, hardware flaws, or endpoint compromise |
+
+The proposal does not claim protection against an attacker who controls an authorized
+endpoint while plaintext is displayed. It also does not claim unconditional security or
+general architectural superiority. Those claims would require a concrete protocol, formal
+analysis, and comparative evidence.
 
 ---
 
@@ -263,6 +390,10 @@ baseline; its measurements do not indicate security or competitiveness.
 
 ## Build and Run
 
+The build instructions below build the existing **v6 educational executable**. They do
+not build or validate a v7 threshold protocol. The optional v7 Shamir demo is strictly
+educational and must not be used to protect data.
+
 ### Requirements
 
 - CMake 3.10 or newer
@@ -292,6 +423,28 @@ cmake --build build --config Release
 
 An empty or invalid build environment should fail explicitly; there is no fallback to
 an insecure pseudo-random source.
+
+### Optional v7 arithmetic demonstration
+
+```powershell
+.\build\Release\void_cipher.exe --v7-shamir-demo
+```
+
+The demo uses a 61-bit prime field, checks interpolation of a toy secret from three shares,
+and deliberately reconstructs that secret in-process. It is neither a cryptographic key
+splitter nor an MPC/decryption demonstration.
+
+## v7 Research Status
+
+The source contains an educational 61-bit Shamir arithmetic demo and research interfaces
+for v7 policy checks and MPC integration. No production-size Shamir implementation,
+distributed key generation, MPC network protocol, threshold AEAD, QKD, PUF, secure-enclave,
+or rollback-resistant storage implementation is provided. The v6 AES-256-GCM path remains
+the only executable encryption path.
+
+Before describing v7 as implemented, the project must select a concrete MPC construction,
+define and analyze its threat model, implement distributed key setup and authenticated
+decryption, evaluate malicious behavior and failures, and obtain independent review.
 
 ---
 

@@ -90,7 +90,7 @@
 \section*{Abstract}
 This report presents a cryptographic retrospective on the development of the "Void Cipher" family (versions 1.0 through 4.3). Initially conceived as a positional data-hiding mechanism with claims of Information-Theoretic Security (ITS), the architecture underwent multiple iterations. This document evaluates those designs through the lens of cryptanalysis. We demonstrate that the initial spatial models failed due to the absence of Shannon entropy bounds and the "Mask Neutralization" flaw. We further analyze the intermediate iteration (v3.0): assuming HMAC-SHA256 is a secure PRF, its core keystream generator was theoretically sound. However, the overall construction severely limited the effective randomness per keystream byte by collapsing the 256-bit PRF output into a 20-bit index, suffered from architectural side-channels, and incurred massive computational waste. Version 4.3 abandoned the spatial architecture in favor of a custom educational AEAD construction; it was not a standardized cipher.
 
-\noindent\textit{Status note: This report describes the historical v4.3 implementation. The current v6 record format uses AES-256-GCM through platform providers and retains v5-format decryption for compatibility.}
+\noindent\textit{Status note: This report describes the historical v4.3 implementation. The current v6 record format uses AES-256-GCM through platform providers and retains v5-format decryption for compatibility. The v7.0 material below describes a non-production research prototype: its 61-bit Shamir demo reconstructs a toy secret in-process, while MPC, QKD, PUF, and enclave components are not implemented.}
 
 \section{Introduction and Self-Critique}
 \textit{This document is a self-critique by the original author.}
@@ -140,5 +140,150 @@ The spatial architecture was abandoned. The v4.3 code was a custom AEAD (Encrypt
 
 \section{Conclusion}
 The Void Cipher project serves as a case study in cryptographic design. It demonstrated that intuitive metaphors do not translate into mathematical security. The v4.3 code was a custom educational AEAD construction, not a standardized primitive. The current v6 format uses AES-256-GCM through platform providers, but this project has not undergone independent security review. Production applications should use established, maintained cryptographic libraries and carefully manage keys and nonces.
+
+\clearpage
+\section{Proposed v7.0 Paper Outline}
+
+The following is a proposed structure for a separate, approximately 25-page research
+manuscript titled \textit{Void Cipher v7.0: A Sovereign Protocol for Threshold MPC and
+Algorithmic Agility}. The page budget is a planning target for the main text, not a claim
+that the present prototype is ready for submission. References and appendices are excluded.
+The term ``sovereign'' is used as a project name, not as a security property.
+
+\begin{center}
+\begin{tabular}{lr}
+\toprule
+\textbf{Manuscript component} & \textbf{Target pages} \\
+\midrule
+Abstract and keywords & 1 \\
+1. Introduction & 2 \\
+2. Background and related work & 3 \\
+3. System and adversary model & 2 \\
+4. Design goals and non-goals & 1 \\
+5. Protocol architecture & 3 \\
+6. Security analysis and limits & 4 \\
+7. Implementation & 2 \\
+8. Evaluation & 3 \\
+9. Limitations, legal, and operational risks & 3 \\
+10. Conclusion and future work & 1 \\
+\midrule
+\textbf{Total main text} & \textbf{25} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection*{1. Introduction}
+\begin{itemize}
+    \item Motivation and research questions.
+    \item Scope: threshold operations and secret-exposure minimization, not a new cipher.
+    \item Contributions, non-contributions, and terminology.
+\end{itemize}
+
+\subsection*{2. Background and Related Work}
+\begin{itemize}
+    \item Secret sharing, threshold cryptography, and distributed key generation.
+    \item MPC security models and threshold AEAD evaluation.
+    \item QKD, authenticated classical channels, PUFs, fuzzy extractors, and enclaves.
+    \item Algorithm agility, anti-rollback mechanisms, and related systems.
+\end{itemize}
+
+\subsection*{3. System and Adversary Model}
+\begin{itemize}
+    \item Parties, trust boundaries, data flow, and protocol state.
+    \item Adversary capabilities, corruption model, collusion bound, and network assumptions.
+    \item Security goals, endpoint assumptions, and out-of-scope threats.
+\end{itemize}
+
+\subsection*{4. Design Goals and Non-Goals}
+\begin{itemize}
+    \item Minimize key exposure and prevent single-server reconstruction.
+    \item Authenticate outputs, bind policy versions, and resist rollback.
+    \item Explicitly exclude claims of absolute secrecy or endpoint invulnerability.
+\end{itemize}
+
+\subsection*{5. Protocol Architecture}
+\begin{itemize}
+    \item Entities, message flow, and distributed key generation.
+    \item Shamir 3-of-5 sharing and its separation from the MPC corruption threshold.
+    \item Threshold AEAD computation and authenticated output release.
+    \item Optional QKD, PUF/fuzzy-extractor, and enclave integrations.
+    \item Record format, signed suite policy, epochs, and migration.
+\end{itemize}
+
+\subsection*{6. Security Analysis and Limits}
+\begin{itemize}
+    \item \textbf{6.1 Claims and evidence:} separate proved, assumed, measured, and open properties.
+    \item \textbf{6.2 Shamir guarantee:} define $\mathbb{F}_q$, $q>2^{256}$, and
+    \[
+        f(x)=K+a_1x+a_2x^2 \pmod q,\qquad S_i=(i,f(i)).
+    \]
+    Any three shares interpolate $f(0)=K$; fewer than three reveal no information in the
+    ideal scheme. Explain why this does not ensure a decryptor avoids reconstruction.
+    \item \textbf{6.3 MPC definition:} name the concrete protocol, adversary type, corruption
+    threshold, setup, network model, abort behavior, and permitted leakage. Do not equate
+    Shamir's reconstruction threshold with the MPC security threshold.
+    \item \textbf{6.4 Non-reconstruction invariant:} define the invariant over setup and
+    execution. Audit provisioning, logs, crashes, debugging, and MPC backends.
+    \item \textbf{6.5 Authenticated decryption:} analyze tag verification, replay, session
+    binding, and whether unauthenticated plaintext can escape.
+    \item \textbf{6.6 QKD:} state device and channel assumptions, classical-channel
+    authentication, key handling, and implementation risks. QKD does not secure endpoints.
+    \item \textbf{6.7 PUF and fuzzy extractors:} analyze residual entropy, helper-data
+    leakage, reliability, tampering, device variation, and side channels.
+    \item \textbf{6.8 Enclaves:} state SGX/TrustZone assumptions and analyze attestation,
+    firmware, side channels, fault injection, hardware flaws, and vendor dependence.
+    \item \textbf{6.9 Rollback resistance:} analyze signed policy epochs, key epochs,
+    protected anchors, stale records, and explicit migration.
+    \item \textbf{6.10 Endpoint exposure:} identify where plaintext appears and discuss
+    malware, display capture, memory access, and authorized-user copying.
+    \item \textbf{6.11 Composition and failures:} study collusion, malicious messages,
+    aborts, quorum loss, availability, and correlated component failures.
+    \item \textbf{6.12 Claim boundary:} state what is proved, assumed, evaluated, and
+    unresolved. Do not claim unconditional security or superiority without evidence.
+\end{itemize}
+
+\subsection*{7. Implementation}
+\begin{itemize}
+    \item Prototype boundary; the current code includes only a 61-bit educational Shamir
+    interpolation demo and interface-level policy/MPC boundaries.
+    \item No production DKG, local share storage, threshold AEAD, or authenticated MPC
+    transport is implemented; identify a reviewed protocol before claiming these properties.
+    \item Enclave integration as defense in depth, not a perfect isolation guarantee.
+    \item Testing, fuzzing, failure handling, reproducibility, and independent review.
+\end{itemize}
+
+\subsection*{8. Evaluation}
+\begin{itemize}
+    \item Research questions, baselines, threat scenarios, and experimental setup.
+    \item Latency, throughput, communication, storage, and recovery overhead.
+    \item Endpoint exposure measurements and reproducibility limits.
+\end{itemize}
+
+\subsection*{9. Limitations, Legal, and Operational Risks}
+\begin{itemize}
+    \item \textbf{9.1 Physical limits:} QKD infrastructure, distance, rate, device trust,
+    outages, and why physical key distribution does not secure endpoints.
+    \item \textbf{9.2 MPC cost and availability:} communication overhead, latency,
+    coordination, partitions, aborts, and recovery.
+    \item \textbf{9.3 Key lifecycle:} DKG, share backup, revocation, quorum loss, disaster
+    recovery, and risks from a trusted dealer.
+    \item \textbf{9.4 Endpoint and human factors:} plaintext display, malware, user copying,
+    operator error, and authorized misuse.
+    \item \textbf{9.5 Hardware and supply chain:} vendor dependence, firmware, attestation
+    roots, manufacturing variation, physical attacks, and side channels.
+    \item \textbf{9.6 Legal and regulatory issues:} jurisdiction-dependent export,
+    privacy, retention, cross-border key management, and intellectual-property questions;
+    legal conclusions require qualified counsel.
+    \item \textbf{9.7 Incident response:} suite retirement, policy revocation, migration,
+    evidence preservation, and suspected compromise.
+    \item \textbf{9.8 Deployment boundary:} prohibit production claims until implementation,
+    formal analysis, and independent review are complete.
+\end{itemize}
+
+\subsection*{10. Conclusion and Future Work}
+\begin{itemize}
+    \item Summarize evidence without generalizing beyond the threat model.
+    \item Identify proof obligations, protocol choices, and evaluation still outstanding.
+\end{itemize}
 
 \end{document}
