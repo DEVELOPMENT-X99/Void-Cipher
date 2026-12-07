@@ -1160,6 +1160,7 @@ struct PartyId {
 };
 
 struct CipherRecord {
+    uint8_t format_version;
     uint32_t suite_id;
     uint64_t policy_epoch;
     uint64_t key_epoch;
@@ -1191,131 +1192,191 @@ struct MpcMessage {
     Bytes authenticated_payload;
 };
 
-// Educational arithmetic only: this 61-bit field is far too small for keys.
-constexpr uint64_t kDemoFieldPrime = (uint64_t{1} << 61) - 1;
+constexpr uint8_t kV7FormatVersion = 0x07;
 
-struct DemoShare {
-    uint64_t x;
-    uint64_t y;
+inline uint8_t parse_v7_header(const Bytes& record) {
+    if (record.empty())
+        throw std::runtime_error("Missing record header.");
+    if (record[0] != kV7FormatVersion)
+        throw std::runtime_error("Unsupported or obsolete record version.");
+    return record[0];
+}
+
+inline Bytes build_v7_authenticated_aad(const Bytes& caller_aad) {
+    // A real v7 AEAD backend must authenticate this entire value as AAD.
+    if (caller_aad.size() == caller_aad.max_size())
+        throw std::length_error("Associated data is too large.");
+    Bytes result;
+    result.reserve(caller_aad.size() + 1);
+    result.push_back(kV7FormatVersion);
+    result.insert(result.end(), caller_aad.begin(), caller_aad.end());
+    return result;
+}
+
+struct ShamirShare {
+    uint8_t x;
+    Bytes y;
 };
 
-inline uint64_t demo_field_add(uint64_t a, uint64_t b) {
-    const uint64_t sum = a + b;
-    return sum >= kDemoFieldPrime ? sum - kDemoFieldPrime : sum;
-}
+struct WipeBytesOnExit {
+    Bytes& bytes;
+    ~WipeBytesOnExit() { secure_clear(bytes); }
+};
 
-inline uint64_t demo_field_sub(uint64_t a, uint64_t b) {
-    return a >= b ? a - b : kDemoFieldPrime - (b - a);
-}
-
-inline uint64_t demo_field_mul(uint64_t a, uint64_t b) {
-    uint64_t result = 0;
-    while (b != 0) {
-        if ((b & 1U) != 0)
-            result = demo_field_add(result, a);
-        a = demo_field_add(a, a);
-        b >>= 1U;
+inline uint8_t gf256_multiply(uint8_t a, uint8_t b) {
+    uint8_t result = 0;
+    for (unsigned bit = 0; bit < 8; ++bit) {
+        const uint8_t b_mask = static_cast<uint8_t>(0U - (b & 1U));
+        result ^= static_cast<uint8_t>(a & b_mask);
+        const uint8_t high_bit_mask =
+            static_cast<uint8_t>(0U - (a >> 7U));
+        a = static_cast<uint8_t>(
+            static_cast<uint8_t>(a << 1U) ^ (0x1bU & high_bit_mask));
+        b = static_cast<uint8_t>(b >> 1U);
     }
     return result;
 }
 
-inline uint64_t demo_field_pow(uint64_t base, uint64_t exponent) {
-    uint64_t result = 1;
-    while (exponent != 0) {
+inline uint8_t gf256_power(uint8_t base, uint8_t exponent) {
+    uint8_t result = 1;
+    for (unsigned bit = 0; bit < 8; ++bit) {
         if ((exponent & 1U) != 0)
-            result = demo_field_mul(result, base);
-        base = demo_field_mul(base, base);
-        exponent >>= 1U;
+            result = gf256_multiply(result, base);
+        base = gf256_multiply(base, base);
+        exponent = static_cast<uint8_t>(exponent >> 1U);
     }
     return result;
 }
 
-inline uint64_t demo_random_field_element() {
-    const uint64_t limit =
-        std::numeric_limits<uint64_t>::max() -
-        (std::numeric_limits<uint64_t>::max() % kDemoFieldPrime);
-    uint64_t candidate = 0;
-    do {
-        if (!secure_random(
-                reinterpret_cast<uint8_t*>(&candidate), sizeof(candidate)))
-            throw std::runtime_error("OS secure random generator failed.");
-    } while (candidate >= limit);
-    return candidate % kDemoFieldPrime;
+inline uint8_t gf256_inverse(uint8_t value) {
+    if (value == 0)
+        throw std::invalid_argument("Zero has no GF(2^8) inverse.");
+    return gf256_power(value, 254);
 }
 
-inline std::array<DemoShare, 5> demo_shamir_split(uint64_t secret) {
-    if (secret >= kDemoFieldPrime)
-        throw std::invalid_argument("Demo secret is outside the field.");
+inline std::array<ShamirShare, 5> shamir_split_3_of_5(
+    const Bytes& secret)
+{
+    if (secret.empty())
+        throw std::invalid_argument("Cannot split an empty secret.");
+    if (secret.size() > std::numeric_limits<size_t>::max() / 2)
+        throw std::length_error("Secret is too large.");
 
-    const uint64_t a1 = demo_random_field_element();
-    const uint64_t a2 = demo_random_field_element();
-    std::array<DemoShare, 5> shares{};
-    for (uint64_t i = 1; i <= shares.size(); ++i) {
-        const uint64_t x = i;
-        const uint64_t x_squared = demo_field_mul(x, x);
-        const uint64_t y = demo_field_add(
-            secret,
-            demo_field_add(
-                demo_field_mul(a1, x),
-                demo_field_mul(a2, x_squared)));
-        shares[static_cast<size_t>(i - 1)] = {x, y};
+    Bytes coefficients(secret.size() * 2);
+    const WipeBytesOnExit wipe_coefficients{coefficients};
+    std::array<ShamirShare, 5> shares{};
+    if (!secure_random(coefficients.data(), coefficients.size()))
+        throw std::runtime_error("OS secure random generator failed.");
+
+    for (uint8_t x = 1; x <= shares.size(); ++x) {
+        shares[x - 1].x = x;
+        shares[x - 1].y.resize(secret.size());
+        for (size_t i = 0; i < secret.size(); ++i) {
+            const uint8_t a1 = coefficients[2 * i];
+            const uint8_t a2 = coefficients[2 * i + 1];
+            const uint8_t x_squared = gf256_multiply(x, x);
+            shares[x - 1].y[i] = static_cast<uint8_t>(
+                secret[i] ^
+                gf256_multiply(a1, x) ^
+                gf256_multiply(a2, x_squared));
+        }
     }
     return shares;
 }
 
-inline uint64_t demo_shamir_reconstruct(
-    const std::array<DemoShare, 3>& shares)
+inline Bytes shamir_reconstruct_3_of_5(
+    const std::array<ShamirShare, 3>& shares)
 {
-    uint64_t secret = 0;
+    const size_t secret_size = shares[0].y.size();
+    if (secret_size == 0)
+        throw std::invalid_argument("Shares contain an empty secret.");
     for (size_t i = 0; i < shares.size(); ++i) {
-        if (shares[i].x == 0 || shares[i].x >= kDemoFieldPrime ||
-            shares[i].y >= kDemoFieldPrime)
-            throw std::invalid_argument("Invalid demo share.");
+        if (shares[i].x == 0 || shares[i].x > 5 ||
+            shares[i].y.size() != secret_size)
+            throw std::invalid_argument("Invalid Shamir share.");
+        for (size_t j = 0; j < i; ++j) {
+            if (shares[i].x == shares[j].x)
+                throw std::invalid_argument("Duplicate Shamir share index.");
+        }
+    }
 
-        uint64_t numerator = 1;
-        uint64_t denominator = 1;
+    Bytes secret(secret_size, 0);
+    for (size_t i = 0; i < shares.size(); ++i) {
+        uint8_t numerator = 1;
+        uint8_t denominator = 1;
         for (size_t j = 0; j < shares.size(); ++j) {
             if (i == j)
                 continue;
-            if (shares[i].x == shares[j].x)
-                throw std::invalid_argument("Duplicate demo share index.");
-
-            numerator = demo_field_mul(
-                numerator,
-                demo_field_sub(0, shares[j].x));
-            denominator = demo_field_mul(
+            numerator = gf256_multiply(numerator, shares[j].x);
+            denominator = gf256_multiply(
                 denominator,
-                demo_field_sub(shares[i].x, shares[j].x));
+                static_cast<uint8_t>(shares[i].x ^ shares[j].x));
         }
-
-        const uint64_t inverse = demo_field_pow(
-            denominator, kDemoFieldPrime - 2);
-        const uint64_t lagrange = demo_field_mul(numerator, inverse);
-        secret = demo_field_add(
-            secret, demo_field_mul(shares[i].y, lagrange));
+        const uint8_t lambda = gf256_multiply(
+            numerator, gf256_inverse(denominator));
+        for (size_t byte = 0; byte < secret_size; ++byte)
+            secret[byte] ^= gf256_multiply(shares[i].y[byte], lambda);
     }
     return secret;
 }
 
 inline int run_shamir_demo() {
-    constexpr uint64_t demo_secret = 0x123456789abcdefULL;
-    const std::array<DemoShare, 5> all_shares =
-        demo_shamir_split(demo_secret);
+    if (gf256_multiply(0x57, 0x83) != 0xc1)
+        throw std::runtime_error("GF(2^8) multiplication vector failed.");
+
+    Bytes demo_secret(32);
+    for (size_t i = 0; i < demo_secret.size(); ++i)
+        demo_secret[i] = static_cast<uint8_t>(i);
+    const std::array<ShamirShare, 5> all_shares =
+        shamir_split_3_of_5(demo_secret);
+
     for (size_t a = 0; a < all_shares.size(); ++a) {
         for (size_t b = a + 1; b < all_shares.size(); ++b) {
             for (size_t c = b + 1; c < all_shares.size(); ++c) {
-                const std::array<DemoShare, 3> quorum = {
+                const std::array<ShamirShare, 3> quorum = {
                     all_shares[a], all_shares[b], all_shares[c]
                 };
-                if (demo_shamir_reconstruct(quorum) != demo_secret)
-                    throw std::runtime_error("Shamir 3-of-5 demo failed.");
+                Bytes reconstructed = shamir_reconstruct_3_of_5(quorum);
+                if (reconstructed != demo_secret)
+                    throw std::runtime_error("Shamir 3-of-5 reconstruction failed.");
+                secure_clear(reconstructed);
             }
         }
     }
 
+    std::array<ShamirShare, 3> duplicate_quorum = {
+        all_shares[0], all_shares[1], all_shares[2]
+    };
+    duplicate_quorum[2].x = duplicate_quorum[1].x;
+    bool duplicate_rejected = false;
+    try {
+        Bytes ignored = shamir_reconstruct_3_of_5(duplicate_quorum);
+        secure_clear(ignored);
+    } catch (const std::invalid_argument&) {
+        duplicate_rejected = true;
+    }
+    if (!duplicate_rejected)
+        throw std::runtime_error("Duplicate Shamir shares were accepted.");
+
+    const Bytes v7_header = {kV7FormatVersion};
+    if (parse_v7_header(v7_header) != kV7FormatVersion)
+        throw std::runtime_error("v7 header parsing failed.");
+    const Bytes v6_header = {0x06};
+    bool downgrade_rejected = false;
+    try {
+        parse_v7_header(v6_header);
+    } catch (const std::runtime_error&) {
+        downgrade_rejected = true;
+    }
+    if (!downgrade_rejected)
+        throw std::runtime_error("Obsolete record version was accepted.");
+    if (build_v7_authenticated_aad({0x41}).front() != kV7FormatVersion)
+        throw std::runtime_error("v7 version was not included in AEAD AAD.");
+
+    secure_clear(demo_secret);
     std::cout
-        << "[PASS] v7 educational Shamir 3-of-5 demo "
-        << "(61-bit field; not cryptographic key protection)\n";
+        << "[PASS] v7 GF(2^8) Shamir 3-of-5 arithmetic and strict-version demo "
+        << "(not an MPC or threshold-AEAD implementation)\n";
     return 0;
 }
 
@@ -1348,6 +1409,8 @@ inline void validate_record_policy(
     const PolicyVerifier& verifier,
     const RollbackResistantAnchor& anchor)
 {
+    if (record.format_version != kV7FormatVersion)
+        throw std::runtime_error("Unsupported or obsolete record version.");
     if (!verifier.verify(policy))
         throw std::runtime_error("Invalid suite policy signature.");
 
@@ -1459,18 +1522,10 @@ private:
     const RollbackResistantAnchor& anchor_;
 };
 
-// Production Shamir 3-of-5 specification:
-//   Choose K, a1, a2 in a finite field F_q, with q > 2^256.
-//   f(x) = K + a1*x + a2*x^2 mod q.
-//   Give party i the share (i, f(i)), for i = 1..5.
-//   Any three shares interpolate f(0)=K; any two reveal no information
-//   in the ideal Shamir model. The executable demo above deliberately uses
-//   only a 61-bit field and is not suitable for protecting keys or data.
-//
-// Do not implement this with ordinary integer arithmetic. A real implementation
-// needs reviewed field operations, canonical encoding, unbiased randomness,
-// side-channel analysis, and tests. A central dealer that sees K and all shares
-// violates the no-single-party-key objective; use a reviewed DKG protocol.
+// Shamir sharing is implemented over GF(2^8), independently for each byte.
+// The demo's single-process reconstruction validates the math only; it is not MPC.
+// Production use still requires authenticated share transport, robust DKG,
+// side-channel review, and a verified threshold-AEAD protocol.
 //
 // SGX/TrustZone, PUF, QKD, and SecureBuffer integrations are not implemented.
 // Enclaves can reduce some exposure but do not eliminate endpoint or hardware risk.
