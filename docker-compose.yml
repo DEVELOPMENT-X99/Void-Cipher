@@ -1,0 +1,48 @@
+version: '3.8'
+
+services:
+  client:
+    build: .
+    container_name: void_client
+    command: ["./build/void_cipher", "--v7-network-demo"]
+    networks:
+      - void_net
+
+  node1:
+    build: .
+    container_name: void_node1
+    command: ["sleep", "infinity"]
+    networks:
+      - void_net
+
+  node2:
+    build: .
+    container_name: void_node2
+    command: ["sleep", "infinity"]
+    networks:
+      - void_net
+
+  node3:
+    build: .
+    container_name: void_node3
+    command: ["sleep", "infinity"]
+    networks:
+      - void_net
+
+  node4:
+    build: .
+    container_name: void_node4
+    command: ["sleep", "infinity"]
+    networks:
+      - void_net
+
+  node5:
+    build: .
+    container_name: void_node5
+    command: ["sleep", "infinity"]
+    networks:
+      - void_net
+
+networks:
+  void_net:
+    driver: bridge
