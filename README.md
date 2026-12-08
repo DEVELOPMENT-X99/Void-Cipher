@@ -20,7 +20,7 @@
 > Void Cipher is a **research and education project**, not a reviewed cryptographic library.
 > v7.0 is a **non-production prototype** with a fully functional local 3-of-5 threshold simulation; the normal executable remains the v6 AES-256-GCM implementation.
 > Its optional Shamir demo uses GF(2^8) bytewise sharing and reconstructs a test secret in-process.
-> Networked Threshold AEAD/MPC, QKD, PUF, and enclave integrations are not implemented.
+> The networked demo is a same-process simulator, not production MPC. It requires OpenSSL 3.5+ for its ML-KEM-768 mode; authenticated node identity, distributed key generation, QKD, PUF, and enclave integrations are not implemented.
 > Neither the existing executable nor the v7 proposal has undergone an independent security audit.
 > Do **not** use this project to protect sensitive or production data.
 > For production use, prefer a vetted library with a maintained API, secure key management, and independent review.
@@ -145,36 +145,42 @@ encapsulation mechanism (KEM), but a KEM is not a drop-in replacement for AES-GC
 PQC mechanisms retain computational assumptions. Existing records need a compatible
 reader or explicit migration/re-encryption; backward compatibility is not automatic.
 
-### Intended networked architecture pipeline (not implemented)
+### Networked threshold simulation
 
-The following diagram describes the target protocol boundary. The repository now includes
-a runnable local threshold pipeline and Shamir arithmetic demo, but it does not implement
-networked MPC, distributed key generation, or networked threshold AEAD.
+The optional `--v7-network-demo` launches five node threads. The client sends the v7
+ciphertext and AAD to Nodes 1, 3, and 5; those nodes establish pairwise ML-KEM-768
+shared secrets, exchange AES-256-GCM-protected Shamir shares, and Node 1 reconstructs
+the key locally before decrypting. The client does not receive the key. It is an
+in-process simulation, **not secure MPC**: Node 1 sees the reconstructed key, and the
+five nodes do not have process or machine isolation.
 
 ```mermaid
 flowchart LR
-    C[Ciphertext + signed policy] --> V[Policy and epoch checks]
-    V --> R[Coordinator relays authenticated MPC messages]
-    subgraph N[Five independent parties; each stores only its local share]
-        N1[Node 1]
-        N2[Node 2]
+    C[Client: ciphertext + AAD] --> N1
+    C --> N3
+    C --> N5
+    subgraph S[Five simulated node threads]
+        N1[Node 1: designated decryptor]
+        N2[Node 2: idle]
         N3[Node 3]
-        N4[Node 4]
+        N4[Node 4: idle]
         N5[Node 5]
     end
-    R --> N1
-    R --> N2
-    R --> N3
-    R --> N4
-    R --> N5
-    N1 --> Q[Selected quorum of at least 3]
-    N2 --> Q
-    N3 --> Q
-    N4 --> Q
-    N5 --> Q
-    Q --> M[MPC evaluates authenticated decryption without reconstructing the key]
-    M --> O[Result sealed to authorized endpoint]
+    N1 <-->|ML-KEM-768 + AES-GCM share| N3
+    N1 <-->|ML-KEM-768 + AES-GCM share| N5
+    N3 <-->|ML-KEM-768 + AES-GCM share| N5
+    N1 --> R[Reconstruct key locally; decrypt]
+    R --> P[Plaintext returned to client]
 ```
+
+ML-KEM protects captured share-transport ciphertexts against the **store-now, decrypt-later**
+threat, assuming a secure implementation and authenticated recipient keys. ML-KEM is a
+key-encapsulation mechanism, not an authentication protocol: this simulator's in-process
+node-key roster is trusted and does not model certificates, signatures, or hostile network
+peers. A deployment must authenticate and pin node identities, implement distributed key
+generation, and use a reviewed threshold-decryption protocol before claiming MPC security.
+The CMake build enables this mode only when OpenSSL 3.5+ is found; otherwise the network
+demo fails closed instead of substituting a non-PQC transport.
 
 ## Security Model & Threat Assumptions
 
@@ -186,11 +192,10 @@ flowchart LR
 | PUF / fuzzy extractor | Derives a repeatable device-bound secret | Entropy, helper-data leakage, tamper, and side-channel properties must be evaluated |
 | SGX / TrustZone | May reduce exposure to some host software | Not assumed immune to side channels, hardware flaws, or endpoint compromise |
 
-The intended Shamir property limits disclosure from fewer than three isolated shares; it
-does not currently protect this executable against server compromise because no distributed
-service is implemented. No claim is made that the prototype protects against supply-chain
-attacks, endpoint compromise, or quantum attacks on its underlying primitives. The endpoint
-and the future MPC backend remain trusted components in the proposed architecture.
+The intended Shamir property limits disclosure from fewer than three isolated shares; the
+threaded demo does not provide isolation between simulated nodes. No claim is made that the
+prototype protects against supply-chain attacks, endpoint compromise, or quantum attacks on
+the underlying AEAD. The endpoint and any future MPC backend remain trusted components.
 `IThresholdMPC` is a contract only; the repository does not include a configured MPC backend.
 
 ### Fail-closed MPC boundary
@@ -498,14 +503,32 @@ strict version selection and constructs a version-bound AAD value. The executabl
 connects this arithmetic to a local v7 AEAD decryption pipeline for the 3-of-5 demonstration.
 It is not an audited key-sharing implementation or a networked MPC service.
 
+### Threaded network simulation (OpenSSL 3.5+)
+
+Build with OpenSSL 3.5 or newer to enable the real ML-KEM-768 handshake path, then run:
+
+```powershell
+.\build\Release\void_cipher.exe --v7-network-demo
+```
+
+```bash
+./build/void_cipher --v7-network-demo
+```
+
+The demo launches five node threads and tests the 1/3/5 quorum. It prints share-transfer
+and decryption logs. Without OpenSSL 3.5+, the executable reports that the feature is
+unavailable; it does not fall back to classical or mock cryptography. CTest registers the
+end-to-end handshake test when ML-KEM support is found, and otherwise tests this fail-closed
+behavior.
+
 ## v7 Research Status
 
 The source contains an educational GF(2^8) Shamir demonstration, a strict v7 version-header
-helper, policy interfaces, and an `IThresholdMPC` contract with a local 3-of-5 simulator.
-The local pipeline demonstrates actual v7 encryption and decryption with exactly three
-shares. No distributed key generation, networked MPC protocol, QKD, PUF, secure-enclave,
-or rollback-resistant storage implementation is provided. The v6 AES-256-GCM path remains
-available in the same executable.
+helper, policy interfaces, a local 3-of-5 pipeline, and an optional threaded network
+simulation. The network simulation uses ML-KEM-768 when built with OpenSSL 3.5+, but
+reconstructs the key at Node 1 and is not MPC. No distributed key generation, authenticated
+node identity, production network service, QKD, PUF, secure-enclave, or rollback-resistant
+storage implementation is provided. The v6 AES-256-GCM path remains available.
 
 Before describing v7 as implemented, the project must select a concrete MPC construction,
 define and analyze its threat model, implement distributed key setup and authenticated

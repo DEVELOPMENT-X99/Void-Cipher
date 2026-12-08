@@ -14,6 +14,16 @@
 #include <memory>
 #include <sstream>
 #include <climits>
+#include <condition_variable>
+#include <deque>
+#include <future>
+#include <mutex>
+#include <thread>
+
+#if defined(VOID_CIPHER_HAS_MLKEM)
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#endif
 
 // ============================================================================
 // 1. OS-LEVEL SECURE RANDOMNESS (CSPRNG)
@@ -80,6 +90,25 @@ struct ShamirShare {
 };
 
 using ShareSetRef = std::vector<ShamirShare>;
+
+struct WipeSharesOnExit {
+    ShareSetRef& shares;
+    ~WipeSharesOnExit()
+    {
+        for (ShamirShare& share : shares)
+            secure_clear(share.y);
+    }
+};
+
+template <size_t N>
+struct WipeShareArrayOnExit {
+    std::array<ShamirShare, N>& shares;
+    ~WipeShareArrayOnExit()
+    {
+        for (ShamirShare& share : shares)
+            secure_clear(share.y);
+    }
+};
 
 // ============================================================================
 // 3. CORRECTED SHA-256 IMPLEMENTATION
@@ -1644,6 +1673,7 @@ public:
         std::array<ShamirShare, 3> quorum = {
             shares[0], shares[1], shares[2]
         };
+        const WipeShareArrayOnExit<3> wipe_quorum{quorum};
         Bytes reconstructed_key =
             shamir_reconstruct_3_of_5(quorum);
 
@@ -1669,13 +1699,15 @@ VoidCipher::encrypt_v7_threshold(
     const std::vector<uint8_t>& masterKey,
     const std::vector<uint8_t>& aad)
 {
-    const std::array<ShamirShare, 5> split =
+    std::array<ShamirShare, 5> split =
         void_cipher::v7::shamir_split_3_of_5(masterKey);
+    const WipeShareArrayOnExit<5> wipe_split{split};
 
     std::vector<ShamirShare> shares(split.begin(), split.end());
+    const WipeSharesOnExit wipe_shares{shares};
     std::vector<uint8_t> ciphertext =
         VoidCipher::encrypt_v7(plaintext, masterKey, aad);
-    return {ciphertext, shares};
+    return {std::move(ciphertext), std::move(shares)};
 }
 
 std::vector<uint8_t> VoidCipher::decrypt_v7_threshold(
@@ -1748,6 +1780,531 @@ inline int run_threshold_mpc_demo()
     return 0;
 }
 
+#if defined(VOID_CIPHER_HAS_MLKEM)
+namespace {
+
+std::mutex network_log_mutex;
+
+void network_log(const std::string& message)
+{
+    std::lock_guard<std::mutex> lock(network_log_mutex);
+    std::cout << message << "\n";
+}
+
+[[noreturn]] void throw_mlkem_error(const char* operation)
+{
+    const unsigned long error = ERR_get_error();
+    char details[256] = {};
+    if (error != 0)
+        ERR_error_string_n(error, details, sizeof(details));
+    std::string message(operation);
+    if (error != 0) {
+        message += ": ";
+        message += details;
+    }
+    throw std::runtime_error(message);
+}
+
+class MlKemKey {
+public:
+    MlKemKey() = default;
+    explicit MlKemKey(EVP_PKEY* key) : key_(key) {}
+    MlKemKey(const MlKemKey&) = delete;
+    MlKemKey& operator=(const MlKemKey&) = delete;
+    MlKemKey(MlKemKey&& other) noexcept : key_(other.key_)
+    {
+        other.key_ = nullptr;
+    }
+    MlKemKey& operator=(MlKemKey&& other) noexcept
+    {
+        if (this != &other) {
+            EVP_PKEY_free(key_);
+            key_ = other.key_;
+            other.key_ = nullptr;
+        }
+        return *this;
+    }
+    ~MlKemKey() { EVP_PKEY_free(key_); }
+
+    EVP_PKEY* get() const { return key_; }
+
+private:
+    EVP_PKEY* key_ = nullptr;
+};
+
+using MlKemContext =
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+
+MlKemKey generate_mlkem_key()
+{
+    ERR_clear_error();
+    MlKemContext context(
+        EVP_PKEY_CTX_new_from_name(nullptr, "ML-KEM-768", nullptr),
+        EVP_PKEY_CTX_free);
+    if (!context ||
+        EVP_PKEY_keygen_init(context.get()) <= 0)
+        throw_mlkem_error("ML-KEM-768 key-generation setup failed");
+
+    EVP_PKEY* key = nullptr;
+    if (EVP_PKEY_generate(context.get(), &key) <= 0)
+        throw_mlkem_error("ML-KEM-768 key generation failed");
+    return MlKemKey(key);
+}
+
+struct KemEncapsulation {
+    std::vector<uint8_t> ciphertext;
+    std::vector<uint8_t> shared_secret;
+};
+
+KemEncapsulation mlkem_encapsulate(EVP_PKEY* recipient_key)
+{
+    ERR_clear_error();
+    MlKemContext context(
+        EVP_PKEY_CTX_new_from_pkey(nullptr, recipient_key, nullptr),
+        EVP_PKEY_CTX_free);
+    if (!context || EVP_PKEY_encapsulate_init(context.get(), nullptr) <= 0)
+        throw_mlkem_error("ML-KEM-768 encapsulation setup failed");
+
+    size_t ciphertext_size = 0;
+    size_t secret_size = 0;
+    if (EVP_PKEY_encapsulate(
+            context.get(), nullptr, &ciphertext_size, nullptr, &secret_size) <= 0)
+        throw_mlkem_error("ML-KEM-768 encapsulation sizing failed");
+
+    KemEncapsulation result;
+    result.ciphertext.resize(ciphertext_size);
+    result.shared_secret.resize(secret_size);
+    if (EVP_PKEY_encapsulate(
+            context.get(),
+            result.ciphertext.data(),
+            &ciphertext_size,
+            result.shared_secret.data(),
+            &secret_size) <= 0) {
+        secure_clear(result.shared_secret);
+        throw_mlkem_error("ML-KEM-768 encapsulation failed");
+    }
+    result.ciphertext.resize(ciphertext_size);
+    result.shared_secret.resize(secret_size);
+    return result;
+}
+
+std::vector<uint8_t> mlkem_decapsulate(
+    EVP_PKEY* recipient_key,
+    const std::vector<uint8_t>& kem_ciphertext)
+{
+    ERR_clear_error();
+    MlKemContext context(
+        EVP_PKEY_CTX_new_from_pkey(nullptr, recipient_key, nullptr),
+        EVP_PKEY_CTX_free);
+    if (!context || EVP_PKEY_decapsulate_init(context.get(), nullptr) <= 0)
+        throw_mlkem_error("ML-KEM-768 decapsulation setup failed");
+
+    size_t secret_size = 0;
+    if (EVP_PKEY_decapsulate(
+            context.get(),
+            nullptr,
+            &secret_size,
+            kem_ciphertext.data(),
+            kem_ciphertext.size()) <= 0)
+        throw_mlkem_error("ML-KEM-768 decapsulation sizing failed");
+
+    std::vector<uint8_t> shared_secret(secret_size);
+    if (EVP_PKEY_decapsulate(
+            context.get(),
+            shared_secret.data(),
+            &secret_size,
+            kem_ciphertext.data(),
+            kem_ciphertext.size()) <= 0) {
+        secure_clear(shared_secret);
+        throw_mlkem_error("ML-KEM-768 decapsulation failed");
+    }
+    shared_secret.resize(secret_size);
+    return shared_secret;
+}
+
+struct ShareEnvelope {
+    uint64_t session_id;
+    uint8_t sender;
+    uint8_t recipient;
+    uint8_t share_index;
+    std::vector<uint8_t> kem_ciphertext;
+    std::vector<uint8_t> encrypted_share;
+};
+
+std::vector<uint8_t> make_share_aad(const ShareEnvelope& envelope)
+{
+    std::vector<uint8_t> aad(11);
+    for (unsigned i = 0; i < 8; ++i)
+        aad[i] = static_cast<uint8_t>(
+            envelope.session_id >> ((7U - i) * 8U));
+    aad[8] = envelope.sender;
+    aad[9] = envelope.recipient;
+    aad[10] = envelope.share_index;
+    return aad;
+}
+
+class SimulatedNetwork {
+public:
+    void send(ShareEnvelope envelope)
+    {
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(2 + envelope.recipient));
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (cancelled_)
+                throw std::runtime_error("Simulated network was cancelled.");
+            inboxes_[envelope.recipient].push_back(std::move(envelope));
+        }
+        condition_.notify_all();
+    }
+
+    ShareEnvelope receive(uint8_t recipient)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        condition_.wait(lock, [this, recipient] {
+            return cancelled_ || !inboxes_[recipient].empty();
+        });
+        if (cancelled_)
+            throw std::runtime_error("Simulated network was cancelled.");
+        ShareEnvelope envelope = std::move(inboxes_[recipient].front());
+        inboxes_[recipient].pop_front();
+        return envelope;
+    }
+
+    void cancel()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            cancelled_ = true;
+        }
+        condition_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    std::array<std::deque<ShareEnvelope>, 5> inboxes_;
+    bool cancelled_ = false;
+};
+
+struct NetworkJob {
+    uint64_t session_id;
+    std::vector<uint8_t> ciphertext;
+    std::vector<uint8_t> aad;
+    std::shared_ptr<std::promise<std::vector<uint8_t>>> result;
+};
+
+struct NodeCommand {
+    std::shared_ptr<NetworkJob> job;
+};
+
+struct NodeCommandQueue {
+    std::mutex mutex;
+    std::condition_variable condition;
+    std::deque<NodeCommand> commands;
+    bool stopped = false;
+};
+
+class NetworkedMpcSimulation {
+public:
+    explicit NetworkedMpcSimulation(ShareSetRef shares)
+        : shares_(std::move(shares))
+    {
+        if (shares_.size() != 5)
+            throw std::invalid_argument("Network simulation requires 5 shares.");
+        try {
+            for (size_t i = 0; i < shares_.size(); ++i)
+                node_keys_[i] = generate_mlkem_key();
+            for (uint8_t node = 0; node < node_threads_.size(); ++node)
+                node_threads_[node] =
+                    std::thread(&NetworkedMpcSimulation::node_loop, this, node);
+        } catch (...) {
+            stop_threads();
+            for (ShamirShare& share : shares_)
+                secure_clear(share.y);
+            throw;
+        }
+    }
+
+    NetworkedMpcSimulation(const NetworkedMpcSimulation&) = delete;
+    NetworkedMpcSimulation& operator=(const NetworkedMpcSimulation&) = delete;
+
+    ~NetworkedMpcSimulation()
+    {
+        stop_threads();
+        network_.cancel();
+        for (ShamirShare& share : shares_)
+            secure_clear(share.y);
+    }
+
+    std::vector<uint8_t> decrypt(
+        const std::vector<uint8_t>& ciphertext,
+        const std::vector<uint8_t>& aad)
+    {
+        const std::array<uint8_t, 3> quorum = {0, 2, 4};
+        const uint64_t session_id = 1;
+        auto result =
+            std::make_shared<std::promise<std::vector<uint8_t>>>();
+        std::future<std::vector<uint8_t>> result_future =
+            result->get_future();
+        auto job = std::make_shared<NetworkJob>(
+            NetworkJob{session_id, ciphertext, aad, result});
+
+        std::array<std::shared_ptr<std::promise<void>>, 3> completions;
+        std::array<std::future<void>, 3> completion_futures;
+        for (size_t i = 0; i < completions.size(); ++i) {
+            completions[i] = std::make_shared<std::promise<void>>();
+            completion_futures[i] = completions[i]->get_future();
+        }
+        {
+            std::lock_guard<std::mutex> lock(completion_mutex_);
+            for (size_t i = 0; i < quorum.size(); ++i)
+                completions_by_node_[quorum[i]] = completions[i];
+        }
+
+        network_log(
+            "[CLIENT] Dispatching ciphertext and AAD to exactly Nodes 1, 3, and 5.");
+        for (uint8_t node : quorum) {
+            NodeCommandQueue& queue = command_queues_[node];
+            {
+                std::lock_guard<std::mutex> lock(queue.mutex);
+                queue.commands.push_back(NodeCommand{job});
+            }
+            queue.condition.notify_one();
+        }
+
+        std::exception_ptr failure;
+        for (std::future<void>& completion : completion_futures) {
+            try {
+                completion.get();
+            } catch (...) {
+                if (!failure)
+                    failure = std::current_exception();
+            }
+        }
+        if (failure)
+            std::rethrow_exception(failure);
+
+        std::vector<uint8_t> plaintext = result_future.get();
+        network_log(
+            "[CLIENT] Received plaintext from Node 1; no master key was sent to or returned to the client.");
+        return plaintext;
+    }
+
+private:
+    void stop_threads() noexcept
+    {
+        for (NodeCommandQueue& queue : command_queues_) {
+            {
+                std::lock_guard<std::mutex> lock(queue.mutex);
+                queue.stopped = true;
+            }
+            queue.condition.notify_one();
+        }
+        for (std::thread& node : node_threads_) {
+            if (node.joinable())
+                node.join();
+        }
+    }
+
+    void node_loop(uint8_t node)
+    {
+        network_log(
+            "[NODE " + std::to_string(node + 1) +
+            "] Online; private ML-KEM-768 key remains local.");
+        NodeCommandQueue& queue = command_queues_[node];
+        for (;;) {
+            NodeCommand command;
+            {
+                std::unique_lock<std::mutex> lock(queue.mutex);
+                queue.condition.wait(lock, [&queue] {
+                    return queue.stopped || !queue.commands.empty();
+                });
+                if (queue.stopped && queue.commands.empty())
+                    return;
+                command = std::move(queue.commands.front());
+                queue.commands.pop_front();
+            }
+            try {
+                process_job(node, *command.job);
+                std::shared_ptr<std::promise<void>> completion;
+                {
+                    std::lock_guard<std::mutex> lock(completion_mutex_);
+                    completion = completions_by_node_[node];
+                    completions_by_node_[node].reset();
+                }
+                if (completion)
+                    completion->set_value();
+            } catch (...) {
+                std::shared_ptr<std::promise<void>> completion;
+                {
+                    std::lock_guard<std::mutex> lock(completion_mutex_);
+                    completion = completions_by_node_[node];
+                    completions_by_node_[node].reset();
+                }
+                if (completion)
+                    completion->set_exception(std::current_exception());
+                network_.cancel();
+                return;
+            }
+        }
+    }
+
+    bool is_quorum_node(uint8_t node) const
+    {
+        return node == 0 || node == 2 || node == 4;
+    }
+
+    void process_job(uint8_t node, const NetworkJob& job)
+    {
+        if (!is_quorum_node(node))
+            throw std::runtime_error("Ciphertext was routed to a non-quorum node.");
+
+        const std::array<uint8_t, 3> quorum = {0, 2, 4};
+        const uint8_t sender_id = static_cast<uint8_t>(node + 1);
+        for (uint8_t peer : quorum) {
+            if (peer == node)
+                continue;
+
+            ShareEnvelope envelope{
+                job.session_id,
+                sender_id,
+                static_cast<uint8_t>(peer + 1),
+                shares_[node].x,
+                {},
+                {}
+            };
+            KemEncapsulation encapsulation =
+                mlkem_encapsulate(node_keys_[peer].get());
+            const void_cipher::v7::WipeBytesOnExit wipe_secret{
+                encapsulation.shared_secret
+            };
+            envelope.kem_ciphertext =
+                std::move(encapsulation.ciphertext);
+            std::vector<uint8_t> channel_aad = make_share_aad(envelope);
+            envelope.encrypted_share = aes_gcm_encrypt_raw(
+                shares_[node].y,
+                encapsulation.shared_secret,
+                channel_aad,
+                nullptr);
+            // A passive recorder gets only a KEM ciphertext and an AEAD-wrapped
+            // share. Store-now/decrypt-later protection assumes the recipient's
+            // ML-KEM public key is authenticated by the deployed identity layer.
+            network_.send(std::move(envelope));
+            network_log(
+                "[NODE " + std::to_string(node + 1) + " -> NODE " +
+                std::to_string(peer + 1) +
+                "] ML-KEM-768 encapsulation completed; share encrypted with AES-256-GCM.");
+        }
+
+        std::vector<ShamirShare> received_shares;
+        const WipeSharesOnExit wipe_received{received_shares};
+        received_shares.push_back(shares_[node]);
+        std::array<bool, 5> seen = {};
+        seen[node] = true;
+        for (size_t i = 0; i < quorum.size() - 1; ++i) {
+            ShareEnvelope envelope = network_.receive(node);
+            if (envelope.session_id != job.session_id ||
+                envelope.recipient != sender_id ||
+                !is_quorum_node(static_cast<uint8_t>(envelope.sender - 1)) ||
+                envelope.share_index != envelope.sender ||
+                envelope.sender == sender_id ||
+                seen[envelope.sender - 1])
+                throw std::runtime_error("Invalid or duplicate network share envelope.");
+
+            std::vector<uint8_t> shared_secret =
+                mlkem_decapsulate(
+                    node_keys_[node].get(), envelope.kem_ciphertext);
+            const void_cipher::v7::WipeBytesOnExit wipe_secret{shared_secret};
+            std::vector<uint8_t> channel_aad = make_share_aad(envelope);
+            std::vector<uint8_t> share_bytes = aes_gcm_decrypt_raw(
+                envelope.encrypted_share,
+                shared_secret,
+                channel_aad);
+            if (share_bytes.size() != shares_[node].y.size()) {
+                secure_clear(share_bytes);
+                throw std::runtime_error("Received share has an invalid length.");
+            }
+            received_shares.push_back(
+                ShamirShare{envelope.share_index, std::move(share_bytes)});
+            seen[envelope.sender - 1] = true;
+            network_log(
+                "[NODE " + std::to_string(node + 1) + " <- NODE " +
+                std::to_string(envelope.sender) +
+                "] ML-KEM-768 decapsulation and AES-256-GCM share authentication passed.");
+        }
+
+        if (node == 0) {
+            if (received_shares.size() != 3)
+                throw std::runtime_error("Node 1 did not receive a 3-share quorum.");
+            std::array<ShamirShare, 3> quorum_shares = {
+                received_shares[0], received_shares[1], received_shares[2]
+            };
+            const WipeShareArrayOnExit<3> wipe_quorum{quorum_shares};
+            std::vector<uint8_t> reconstructed_key =
+                void_cipher::v7::shamir_reconstruct_3_of_5(quorum_shares);
+            const void_cipher::v7::WipeBytesOnExit wipe_key{
+                reconstructed_key
+            };
+            std::vector<uint8_t> plaintext =
+                VoidCipher::decrypt_v7(
+                    job.ciphertext, reconstructed_key, job.aad);
+            job.result->set_value(std::move(plaintext));
+            network_log(
+                "[NODE 1] Reconstructed the key in local memory, decrypted the record, and wiped the reconstructed key.");
+        }
+
+    }
+
+    ShareSetRef shares_;
+    std::array<MlKemKey, 5> node_keys_;
+    SimulatedNetwork network_;
+    std::array<NodeCommandQueue, 5> command_queues_;
+    std::array<std::shared_ptr<std::promise<void>>, 5> completions_by_node_;
+    std::mutex completion_mutex_;
+    std::array<std::thread, 5> node_threads_;
+};
+
+} // namespace
+#endif
+
+inline int run_networked_mpc_demo()
+{
+#if !defined(VOID_CIPHER_HAS_MLKEM)
+    std::cerr
+        << "[UNAVAILABLE] The networked demo requires OpenSSL 3.5+ with ML-KEM-768. "
+        << "No non-PQC fallback is used.\n";
+    return 2;
+#else
+    const std::string message = "Void Cipher v7 Networked MPC Test";
+    const std::vector<uint8_t> plaintext(message.begin(), message.end());
+    const std::vector<uint8_t> aad = {'V', '7', '-', 'N', 'E', 'T'};
+    std::vector<uint8_t> master_key(32);
+    const void_cipher::v7::WipeBytesOnExit wipe_master{master_key};
+    if (!secure_random(master_key.data(), master_key.size()))
+        throw std::runtime_error("CSPRNG failed while generating the master key.");
+
+    auto encrypted = VoidCipher::encrypt_v7_threshold(
+        plaintext, master_key, aad);
+    std::vector<uint8_t> ciphertext = std::move(encrypted.first);
+    ShareSetRef shares = std::move(encrypted.second);
+    secure_clear(master_key);
+    network_log("[CLIENT] Original master-key buffer wiped; only ciphertext and shares are dispatched.");
+
+    NetworkedMpcSimulation network(std::move(shares));
+    std::vector<uint8_t> decrypted = network.decrypt(ciphertext, aad);
+    if (decrypted != plaintext) {
+        secure_clear(ciphertext);
+        secure_clear(decrypted);
+        throw std::runtime_error("Networked 3-of-5 threshold round trip mismatch.");
+    }
+    std::cout << "[PASS] Networked 3-of-5 threshold decryption with ML-KEM-768.\n";
+    secure_clear(ciphertext);
+    secure_clear(decrypted);
+    return 0;
+#endif
+}
+
 namespace void_cipher {
 namespace v7 {
 
@@ -1815,6 +2372,14 @@ int main(int argc, char* argv[]) {
             return run_threshold_mpc_demo();
         } catch (const std::exception& e) {
             std::cerr << "[V7 MPC DEMO FAIL] " << e.what() << "\n";
+            return 1;
+        }
+    }
+    if (argc == 2 && std::string(argv[1]) == "--v7-network-demo") {
+        try {
+            return run_networked_mpc_demo();
+        } catch (const std::exception& e) {
+            std::cerr << "[V7 NETWORK DEMO FAIL] " << e.what() << "\n";
             return 1;
         }
     }
