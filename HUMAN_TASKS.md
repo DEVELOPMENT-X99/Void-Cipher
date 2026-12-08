@@ -1,0 +1,73 @@
+# HUMAN_TASKS.md - what a human must do before v8.0 runs
+
+The v8 binaries **fail closed**: missing liboqs, MP-SPDZ, `/dev/shm`, or pinned keys => hard error,
+never a weaker fallback. Work through this list top to bottom. Linux/Docker only (Ubuntu 24.04 tested).
+
+## A. Install dependencies
+- [ ] `sudo apt install build-essential cmake ninja-build pkg-config libssl-dev libzmq3-dev cppzmq-dev python3 git`
+- [ ] Build **liboqs >= 0.12** (Ubuntu 24.04 has no package). Must include ML-KEM-768:
+  ```bash
+  git clone --depth 1 --branch 0.12.0 https://github.com/open-quantum-safe/liboqs.git
+  cmake -S liboqs -B liboqs/build -GNinja -DCMAKE_INSTALL_PREFIX=/opt/liboqs \
+        -DBUILD_SHARED_LIBS=ON -DOQS_BUILD_ONLY_LIB=ON
+  sudo cmake --build liboqs/build --target install
+  export LD_LIBRARY_PATH=/opt/liboqs/lib
+  ```
+- [ ] Clone and build **MP-SPDZ** (pin a release tag; record it here: `______`):
+  ```bash
+  git clone https://github.com/data61/MP-SPDZ.git /opt/MP-SPDZ && cd /opt/MP-SPDZ
+  git checkout <release-tag>
+  make -j"$(nproc)" setup && make -j"$(nproc)" malicious-rep-bin-party.x
+  export MPSPDZ_ROOT=/opt/MP-SPDZ
+  ```
+- [ ] Confirm `$MPSPDZ_ROOT/compile.py` and `$MPSPDZ_ROOT/malicious-rep-bin-party.x` exist.
+- [ ] Ensure the build host can download the Bristol Fashion `aes_256` circuit once
+      (MP-SPDZ `Compiler/circuit.py` fetches it on first compile), or pre-place it under
+      `$MPSPDZ_ROOT/Programs/Circuits/`.
+
+## B. Build
+- [ ] `cmake -S . -B build -DVOID_BUILD_V8=ON -Dliboqs_DIR=/opt/liboqs/lib/cmake/liboqs -DMPSPDZ_ROOT=$MPSPDZ_ROOT`
+- [ ] `cmake --build build` - CMake must print **no** "NOT found" warnings.
+- [ ] `./build/network_node selftest --dir .` prints `[PASS] ML-KEM-768 ...`
+
+## C. MANDATORY verification of the MPC program (not verifiable in the authoring environment)
+`mpc/void_gcm_decrypt.mpc` was checked **only against a Python mock** of the MP-SPDZ types
+(Lagrange recombination, GHASH, CTR and tag logic match OpenSSL AES-GCM, tampered tag releases nothing).
+These MP-SPDZ-specific details are **unverified** and must be confirmed against your pinned version:
+- [ ] `sbit.get_input_from(player)` and `sbit(0)/sbit(1)` constants; `sbitvec.from_vec(...)`/`.v`
+- [ ] `Circuit('aes_256')` calling convention and **bit order** (`BRISTOL_MSB_FIRST` flag in the .mpc)
+- [ ] `print_ln('%s', bit.reveal())` output for binary types (backend parses `VC_OK` / `VC_B` lines)
+- [ ] `Player-Data/Input-Binary-P<i>-0` is read as whitespace-separated 0/1 text (else adapt `append_bits`)
+- [ ] Party flags `-N 3 -p <i> -h <host0> -pn <port>` for `malicious-rep-bin-party.x`
+- [ ] Known-answer test: run `provision` + `decrypt` (Section E) on 3 hosts and confirm the plaintext
+      equals the input. A wrong bit order/format shows up as `GCM authentication failed` (safe failure).
+- [ ] Compile + run time for your max size (`kMaxCt=64`, `kMaxAad=32` in `src/void_common.h`) is acceptable.
+
+## D. Keys and identity
+- [ ] On each node host `i`: `network_node keygen --id i --dir /secure/dir` (secret key is mode 0600).
+- [ ] Copy every `node<i>.kem.pub` to the client **out of band**; compare the printed SHA-256 fingerprints
+      by a second channel. These pinned keys are the only node authentication (ML-KEM does not authenticate).
+- [ ] Put the secret key on an encrypted volume / HSM-backed secret store. Never commit `*.kem.sec`.
+
+## E. Run (5 nodes; nodes 1,3,5 form the decrypt quorum; MPC party 0 = node 1)
+```bash
+# every node i (own MP-SPDZ checkout/copy per node on a shared host):
+network_node serve --id i --bind tcp://0.0.0.0:556i --dir KEYS --mpc-root $MPSPDZ_ROOT \
+                   --mpc-host0 <node1-ip> --mpc-port 14000
+# client:
+EP=1=tcp://n1:5561,2=tcp://n2:5562,3=tcp://n3:5563,4=tcp://n4:5564,5=tcp://n5:5565
+network_client provision --dir PUBKEYS --endpoints $EP --in msg.txt --record-out rec.bin --aad ctx
+network_client decrypt   --dir PUBKEYS --endpoints $EP --record rec.bin
+```
+- [ ] Open firewall: 5561-5565/tcp (client->node) and MP-SPDZ ports `14000..` between nodes 1/3/5.
+- [ ] Nodes 1,3,5 must reach each other on the MPC port; use a private network.
+
+## F. Known limitations you must accept or fix before any real use
+- [ ] **Output recipient**: party 0 (node 1) learns the plaintext and relays it over the ML-KEM channel.
+      Hiding it from all nodes needs the client as an MPC party (future work).
+- [ ] **Provisioning**: the client briefly holds the master key to split it. Replace with distributed key generation.
+- [ ] **Client authorization**: any holder of node public keys can submit requests. Add ML-DSA/mTLS client auth.
+- [ ] **Share persistence**: shares live in node RAM only; a restart loses them (by design). Add sealed storage.
+- [ ] **Availability**: a request that reaches only some quorum nodes makes the others wait until `--mpc-timeout`.
+- [ ] Circuit size limits: plaintext <= 64 B, AAD <= 32 B (per-bit MPC GHASH). Raise only after benchmarking.
+- [ ] Independent security review of everything above. This is an unaudited research prototype.
