@@ -74,6 +74,13 @@ inline void secure_clear(void* p, size_t n) {
     #endif
 }
 
+struct ShamirShare {
+    uint8_t x;
+    std::vector<uint8_t> y;
+};
+
+using ShareSetRef = std::vector<ShamirShare>;
+
 // ============================================================================
 // 3. CORRECTED SHA-256 IMPLEMENTATION
 // ============================================================================
@@ -257,6 +264,25 @@ std::vector<uint8_t> standard_aead_decrypt(
 
 class VoidCipher {
 public:
+    static std::vector<uint8_t> encrypt_v7(
+        const std::vector<uint8_t>& plaintext,
+        const std::vector<uint8_t>& masterKey,
+        const std::vector<uint8_t>& aad = {});
+    static std::vector<uint8_t> decrypt_v7(
+        const std::vector<uint8_t>& ciphertext,
+        const std::vector<uint8_t>& masterKey,
+        const std::vector<uint8_t>& aad = {});
+    static std::pair<
+        std::vector<uint8_t>,
+        std::vector<ShamirShare>> encrypt_v7_threshold(
+            const std::vector<uint8_t>& plaintext,
+            const std::vector<uint8_t>& masterKey,
+            const std::vector<uint8_t>& aad = {});
+    static std::vector<uint8_t> decrypt_v7_threshold(
+        const std::vector<uint8_t>& ciphertext,
+        const ShareSetRef& shares,
+        const std::vector<uint8_t>& aad = {});
+
     static void store_u64_be(uint8_t out[8], uint64_t value) {
         for (int b = 7; b >= 0; --b) {
             out[7 - b] = static_cast<uint8_t>((value >> (b * 8)) & 0xff);
@@ -1153,6 +1179,8 @@ namespace void_cipher {
 namespace v7 {
 
 using Bytes = std::vector<uint8_t>;
+using ::ShamirShare;
+using ::ShareSetRef;
 using SessionId = std::array<uint8_t, 16>;
 
 struct PartyId {
@@ -1212,11 +1240,6 @@ inline Bytes build_v7_authenticated_aad(const Bytes& caller_aad) {
     result.insert(result.end(), caller_aad.begin(), caller_aad.end());
     return result;
 }
-
-struct ShamirShare {
-    uint8_t x;
-    Bytes y;
-};
 
 struct WipeBytesOnExit {
     Bytes& bytes;
@@ -1420,6 +1443,54 @@ inline int run_shamir_demo() {
     return 0;
 }
 
+} // namespace v7
+} // namespace void_cipher
+
+std::vector<uint8_t> VoidCipher::encrypt_v7(
+    const std::vector<uint8_t>& plaintext,
+    const std::vector<uint8_t>& masterKey,
+    const std::vector<uint8_t>& aad)
+{
+    if (masterKey.size() != 32)
+        throw std::runtime_error("v7 AES-256-GCM requires a 32-byte key.");
+
+    const std::vector<uint8_t> authenticated_aad =
+        void_cipher::v7::build_v7_authenticated_aad(aad);
+    std::vector<uint8_t> raw = aes_gcm_encrypt_raw(
+        plaintext, masterKey, authenticated_aad, nullptr);
+
+    std::vector<uint8_t> ciphertext;
+    ciphertext.reserve(raw.size() + 1);
+    ciphertext.push_back(void_cipher::v7::kV7FormatVersion);
+    ciphertext.insert(ciphertext.end(), raw.begin(), raw.end());
+    secure_clear(raw);
+    return ciphertext;
+}
+
+std::vector<uint8_t> VoidCipher::decrypt_v7(
+    const std::vector<uint8_t>& ciphertext,
+    const std::vector<uint8_t>& masterKey,
+    const std::vector<uint8_t>& aad)
+{
+    if (masterKey.size() != 32)
+        throw std::runtime_error("v7 AES-256-GCM requires a 32-byte key.");
+    if (ciphertext.empty())
+        throw std::runtime_error("Missing v7 record header.");
+    if (ciphertext[0] != void_cipher::v7::kV7FormatVersion)
+        throw std::runtime_error("Unsupported or obsolete record version.");
+
+    const std::vector<uint8_t> authenticated_aad =
+        void_cipher::v7::build_v7_authenticated_aad(aad);
+    return aes_gcm_decrypt_raw(
+        ciphertext.data() + 1,
+        ciphertext.size() - 1,
+        masterKey,
+        authenticated_aad);
+}
+
+namespace void_cipher {
+namespace v7 {
+
 class PolicyVerifier {
 public:
     virtual bool verify(const SignedSuitePolicy& policy) const = 0;
@@ -1517,6 +1588,10 @@ public:
         const AuthorizedRecipient& recipient,
         const std::array<PartyId, 3>& quorum,
         MpcTransport& transport) = 0;
+    virtual Bytes decrypt_to_authorized_recipient(
+        const Bytes& ciphertext,
+        const ShareSetRef& shares,
+        const Bytes& aad) = 0;
     virtual ~IThresholdMPC() = default;
 };
 
@@ -1533,7 +1608,148 @@ public:
         throw std::logic_error(
             "No verified threshold-AEAD backend is configured; refusing decryption.");
     }
+
+    Bytes decrypt_to_authorized_recipient(
+        const Bytes&,
+        const ShareSetRef&,
+        const Bytes&) override
+    {
+        throw std::logic_error(
+            "No verified threshold-AEAD backend is configured; refusing decryption.");
+    }
 };
+
+class LocalMPCSimulator final : public IThresholdMPC {
+public:
+    SealedPlaintext evaluate_decrypt(
+        const SessionId&,
+        const CipherRecord&,
+        const AuthorizedRecipient&,
+        const std::array<PartyId, 3>&,
+        MpcTransport&) override
+    {
+        throw std::logic_error(
+            "LocalMPCSimulator requires ciphertext, shares, and AAD for this local pipeline.");
+    }
+
+    Bytes decrypt_to_authorized_recipient(
+        const Bytes& ciphertext,
+        const ShareSetRef& shares,
+        const Bytes& aad) override
+    {
+        if (shares.size() != 3)
+            throw std::invalid_argument(
+                "LocalMPCSimulator requires exactly 3 shares.");
+
+        std::array<ShamirShare, 3> quorum = {
+            shares[0], shares[1], shares[2]
+        };
+        Bytes reconstructed_key =
+            shamir_reconstruct_3_of_5(quorum);
+
+        Bytes plaintext;
+        try {
+            plaintext = ::VoidCipher::decrypt_v7(
+                ciphertext, reconstructed_key, aad);
+        } catch (...) {
+            secure_clear(reconstructed_key);
+            throw;
+        }
+        secure_clear(reconstructed_key);
+        return plaintext;
+    }
+};
+
+} // namespace v7
+} // namespace void_cipher
+
+std::pair<std::vector<uint8_t>, std::vector<ShamirShare>>
+VoidCipher::encrypt_v7_threshold(
+    const std::vector<uint8_t>& plaintext,
+    const std::vector<uint8_t>& masterKey,
+    const std::vector<uint8_t>& aad)
+{
+    const std::array<ShamirShare, 5> split =
+        void_cipher::v7::shamir_split_3_of_5(masterKey);
+
+    std::vector<ShamirShare> shares(split.begin(), split.end());
+    std::vector<uint8_t> ciphertext =
+        VoidCipher::encrypt_v7(plaintext, masterKey, aad);
+    return {ciphertext, shares};
+}
+
+std::vector<uint8_t> VoidCipher::decrypt_v7_threshold(
+    const std::vector<uint8_t>& ciphertext,
+    const ShareSetRef& shares,
+    const std::vector<uint8_t>& aad)
+{
+    void_cipher::v7::LocalMPCSimulator simulator;
+    return simulator.decrypt_to_authorized_recipient(
+        ciphertext, shares, aad);
+}
+
+inline int run_threshold_mpc_demo()
+{
+    if (void_cipher::v7::gf256_multiply(0x57, 0x83) != 0xc1)
+        throw std::runtime_error("GF(2^8) multiplication vector failed.");
+
+    std::vector<uint8_t> master_key(32);
+    if (!secure_random(master_key.data(), master_key.size()))
+        throw std::runtime_error("CSPRNG failed while generating the master key.");
+
+    const std::string message = "Void Cipher v7 End-to-End Test";
+    const std::vector<uint8_t> plaintext(message.begin(), message.end());
+    const std::vector<uint8_t> aad = {'V', '7', '-', 'M', 'P', 'C'};
+
+    auto threshold_result =
+        VoidCipher::encrypt_v7_threshold(
+            plaintext, master_key, aad);
+    std::vector<uint8_t> ciphertext = std::move(threshold_result.first);
+    ShareSetRef all_shares = std::move(threshold_result.second);
+
+    secure_clear(master_key);
+
+    ShareSetRef quorum_1_3_5 = {
+        all_shares[0], all_shares[2], all_shares[4]
+    };
+    std::vector<uint8_t> decrypted =
+        VoidCipher::decrypt_v7_threshold(
+            ciphertext, quorum_1_3_5, aad);
+    if (decrypted != plaintext)
+        throw std::runtime_error("3-of-5 threshold round trip mismatch.");
+
+    std::cout << "Decrypted: "
+              << std::string(decrypted.begin(), decrypted.end()) << "\n";
+    std::cout << "[PASS] 3-of-5 threshold encryption/decryption round trip\n";
+
+    ShareSetRef insufficient = {
+        all_shares[0], all_shares[1]
+    };
+    try {
+        std::vector<uint8_t> rejected =
+            VoidCipher::decrypt_v7_threshold(
+                ciphertext, insufficient, aad);
+        secure_clear(rejected);
+        throw std::runtime_error(
+            "Insufficient shares unexpectedly decrypted the record.");
+    } catch (const std::invalid_argument&) {
+        std::cout
+            << "[PASS] System correctly rejected decryption with insufficient shares.\n";
+    }
+
+    secure_clear(ciphertext);
+    secure_clear(decrypted);
+    for (ShamirShare& share : all_shares)
+        secure_clear(share.y);
+    for (ShamirShare& share : quorum_1_3_5)
+        secure_clear(share.y);
+    for (ShamirShare& share : insufficient)
+        secure_clear(share.y);
+    return 0;
+}
+
+namespace void_cipher {
+namespace v7 {
 
 class ThresholdAeadMpc {
 public:
@@ -1594,6 +1810,14 @@ private:
 } // namespace void_cipher
 
 int main(int argc, char* argv[]) {
+    if (argc == 2 && std::string(argv[1]) == "--v7-mpc-demo") {
+        try {
+            return run_threshold_mpc_demo();
+        } catch (const std::exception& e) {
+            std::cerr << "[V7 MPC DEMO FAIL] " << e.what() << "\n";
+            return 1;
+        }
+    }
     if (argc == 2 && std::string(argv[1]) == "--v7-shamir-demo") {
         try {
             return void_cipher::v7::run_shamir_demo();
@@ -1630,6 +1854,13 @@ int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
 #endif
+
+    try {
+        run_threshold_mpc_demo();
+    } catch (const std::exception& e) {
+        std::cerr << "[V7 MPC DEMO FAIL] " << e.what() << "\n";
+        return 1;
+    }
 
     std::cout << "=== VOID CIPHER v6 (AES-256-GCM) ===\n\n";
     try {

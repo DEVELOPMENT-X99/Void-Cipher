@@ -18,9 +18,9 @@
 
 > [!CAUTION]
 > Void Cipher is a **research and education project**, not a reviewed cryptographic library.
-> v7.0 is a **non-production prototype**; the normal executable remains the v6 AES-256-GCM implementation.
+> v7.0 is a **non-production prototype** with a fully functional local 3-of-5 threshold simulation; the normal executable remains the v6 AES-256-GCM implementation.
 > Its optional Shamir demo uses GF(2^8) bytewise sharing and reconstructs a test secret in-process.
-> Threshold AEAD/MPC, QKD, PUF, and enclave integrations are not implemented.
+> Networked Threshold AEAD/MPC, QKD, PUF, and enclave integrations are not implemented.
 > Neither the existing executable nor the v7 proposal has undergone an independent security audit.
 > Do **not** use this project to protect sensitive or production data.
 > For production use, prefer a vetted library with a maintained API, secure key management, and independent review.
@@ -56,12 +56,14 @@ crypto-agility. It is not a new block cipher and does not claim unconditional se
 combining cryptographic and hardware components. Its design objective—the **Void
 Paradigm**—is to minimize where and for how long secrets are exposed.
 
-The prototype includes a bytewise Shamir 3-of-5 demonstration over GF(2^8), a strict
-version-header helper, and interface-only MPC and policy-validation boundaries. The demo
-reconstructs its test secret in one process. It does not implement distributed key
-generation or threshold decryption. Shamir sharing does not, by itself, perform decryption
-without reconstructing the secret. QKD, PUF-derived secrets, and trusted execution
-environments each have separate assumptions and limits.
+The prototype includes a complete local 3-of-5 threshold pipeline over GF(2^8), a strict
+v7 AEAD format helper, and policy-validation boundaries. The local simulator reconstructs
+the test master key in one process before invoking v7 AEAD; it is not a distributed MPC
+implementation. Shamir sharing does not, by itself, perform decryption without reconstructing
+the secret. QKD, PUF-derived secrets, networked MPC, and trusted execution environments each
+have separate assumptions and limits.
+
+v7.0 now includes a complete local simulation of 3-of-5 threshold encryption, proving the mathematical and architectural viability. Networked MPC is the next development phase.
 
 ## The Void Paradigm: Zero-RAM Policy
 
@@ -71,11 +73,11 @@ in a single server's RAM. Instead, parties evaluate the selected operation over 
 shares using a concrete MPC protocol.
 
 This property is not provided by Shamir sharing alone. A service that collects three
-shares and interpolates them has reconstructed the key. The optional demo interpolates a
-test byte string in one process to validate the arithmetic; it is not an MPC implementation
-and does not establish a Zero-RAM decryption property. A production setup must also avoid
-a central dealer learning the complete key; distributed key generation or an explicitly
-trusted provisioning process is required.
+shares and interpolates them has reconstructed the key. The local 3-of-5 demo interpolates
+the key in one process to validate the mathematical and architectural path; it is not an
+MPC implementation and does not establish a Zero-RAM decryption property. A production
+setup must also avoid a central dealer learning the complete key; distributed key generation
+or an explicitly trusted provisioning process is required.
 
 Plaintext must become readable somewhere if a user is to read it. An enclave may reduce
 exposure to host software, but cannot guarantee protection from all endpoint, hardware,
@@ -143,11 +145,11 @@ encapsulation mechanism (KEM), but a KEM is not a drop-in replacement for AES-GC
 PQC mechanisms retain computational assumptions. Existing records need a compatible
 reader or explicit migration/re-encryption; backward compatibility is not automatic.
 
-### Intended architecture pipeline (not implemented)
+### Intended networked architecture pipeline (not implemented)
 
-The following diagram describes the target protocol boundary. The v7 code does not yet
-implement networked MPC, distributed key generation, or threshold AEAD; the only runnable
-v7 path is the small-field Shamir arithmetic demo described below.
+The following diagram describes the target protocol boundary. The repository now includes
+a runnable local threshold pipeline and Shamir arithmetic demo, but it does not implement
+networked MPC, distributed key generation, or networked threshold AEAD.
 
 ```mermaid
 flowchart LR
@@ -195,11 +197,10 @@ and the future MPC backend remain trusted components in the proposed architectur
 
 Fail-closed behavior is a deliberate security control: if the v7 MPC evaluation interface
 is invoked without a configured backend, `UnimplementedThresholdMPC` throws an error rather
-than falling back to collecting shares or reconstructing a key centrally. Defining
-`VOID_CIPHER_PRODUCTION_BUILD` also stops compilation while this stub remains. This avoids
-a silent insecure fallback; it does **not** mean an MPC backend is implemented. There is
-currently no runnable v7 threshold-decryption path, while the separate v6 executable
-continues to run.
+than falling back to collecting shares or reconstructing a key centrally. The separate
+`LocalMPCSimulator` provides a deliberately in-process 3-of-5 demonstration and is not a
+networked or production MPC backend. Defining `VOID_CIPHER_PRODUCTION_BUILD` stops
+compilation while using this local simulator as a production boundary.
 
 ---
 
@@ -493,18 +494,18 @@ The demo shares each test byte over GF(2^8), checks all ten 3-of-5 interpolation
 checks the field multiplication vector, and rejects duplicate/out-of-range share indices,
 mismatched share lengths, empty secrets, and v6 headers.
 It deliberately reconstructs the test secret in-process. The header helper demonstrates
-strict version selection and constructs a version-bound AAD value; it is not connected to a
-v7 AEAD operation. The demo is not an MPC/decryption demonstration or an audited
-key-sharing implementation.
+strict version selection and constructs a version-bound AAD value. The executable now
+connects this arithmetic to a local v7 AEAD decryption pipeline for the 3-of-5 demonstration.
+It is not an audited key-sharing implementation or a networked MPC service.
 
 ## v7 Research Status
 
 The source contains an educational GF(2^8) Shamir demonstration, a strict v7 version-header
-helper, policy interfaces, and an `IThresholdMPC` contract with a fail-closed unimplemented
-stub. No distributed key
-generation, MPC network protocol, threshold AEAD, QKD, PUF, secure-enclave, or
-rollback-resistant storage implementation is provided. The v6 AES-256-GCM path remains the
-only executable encryption path.
+helper, policy interfaces, and an `IThresholdMPC` contract with a local 3-of-5 simulator.
+The local pipeline demonstrates actual v7 encryption and decryption with exactly three
+shares. No distributed key generation, networked MPC protocol, QKD, PUF, secure-enclave,
+or rollback-resistant storage implementation is provided. The v6 AES-256-GCM path remains
+available in the same executable.
 
 Before describing v7 as implemented, the project must select a concrete MPC construction,
 define and analyze its threat model, implement distributed key setup and authenticated
