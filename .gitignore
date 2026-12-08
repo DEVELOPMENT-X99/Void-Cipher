@@ -68,3 +68,5 @@ Testing/
 .cache/
 
 *.kem.sec
+
+*.kem.sec
