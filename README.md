@@ -1,5 +1,9 @@
 # Void Cipher v7.0: A Sovereign Threshold Cryptography Prototype
+## 🐳 Quick Start with Docker (Recommended)
+You can run the entire Void Cipher distributed simulation without installing any C++ compilers or OpenSSL dependencies.
 
+```bash
+docker-compose up --build
 <div align="center">
 
 ### A cryptographic engineering retrospective and educational AEAD implementation
