@@ -1,0 +1,232 @@
+// Void Cipher v8.0 - network node.
+//   network_node keygen --id N --dir KEYDIR
+//   network_node serve  --id N --bind tcp://0.0.0.0:556N --dir KEYDIR
+//                       --mpc-root MPSPDZ --mpc-program-dir DIR --mpc-host0 HOST [--mpc-port P]
+//                       [--mpc-timeout S] [--no-mpc]
+//   network_node selftest --dir KEYDIR            (ML-KEM + AEAD channel round trip)
+//
+// A node stores ONE Shamir share (in locked RAM only) and takes part in the 3-party
+// MPC decryption. It never reconstructs the master key.
+
+#include "mpc_backend.h"
+
+#include <iostream>
+#include <map>
+#include <unordered_set>
+
+using namespace void_cipher::v8;
+
+namespace {
+
+std::map<std::string, std::string> parse_args(int argc, char** argv, int first) {
+    std::map<std::string, std::string> a;
+    for (int i = first; i < argc; ++i) {
+        std::string k = argv[i];
+        if (k.rfind("--", 0) != 0) throw VoidError("unexpected argument: " + k);
+        k = k.substr(2);
+        if (k == "no-mpc") { a[k] = "1"; continue; }
+        if (i + 1 >= argc) throw VoidError("missing value for --" + k);
+        a[k] = argv[++i];
+    }
+    return a;
+}
+std::string need(const std::map<std::string, std::string>& a, const std::string& k) {
+    auto it = a.find(k);
+    if (it == a.end()) throw VoidError("missing required option --" + k);
+    return it->second;
+}
+std::string opt(const std::map<std::string, std::string>& a, const std::string& k, const std::string& d) {
+    auto it = a.find(k);
+    return it == a.end() ? d : it->second;
+}
+
+std::string key_path(const std::string& dir, int id, const char* ext) {
+    return dir + "/node" + std::to_string(id) + ".kem." + ext;
+}
+
+struct StoredShare { uint8_t x; Secret y; };
+
+class Node {
+public:
+    Node(int id, const std::string& dir, std::unique_ptr<RealMPCBackend> backend)
+        : id_(id), backend_(std::move(backend)) {
+        struct stat st{};
+        const std::string sec_path = key_path(dir, id, "sec");
+        if (stat(sec_path.c_str(), &st) != 0) throw VoidError("missing " + sec_path + " (run keygen)");
+        if ((st.st_mode & 077) != 0) throw VoidError(sec_path + " must be mode 0600");
+        pub_ = read_file(key_path(dir, id, "pub"));
+        Bytes s = read_file(sec_path);
+        sec_ = Secret(s.data(), s.size());
+        cleanse(s);
+    }
+
+    // Always returns a frame list ready to send (REP sockets must answer).
+    std::vector<Bytes> handle(const std::vector<Bytes>& f) {
+        try {
+            if (f.size() != 3 || f[0].size() != kem_ct_len() || f[1].size() != 12)
+                throw VoidError("malformed envelope");
+            const Bytes& kem_ct = f[0];
+            const std::string replay_key = hex(sha256(kem_ct));
+            Secret ss = kem_decaps(kem_ct, sec_);
+            Secret k_req, k_resp;
+            derive_channel_keys(ss, kem_ct, pub_, k_req, k_resp);
+            Secret plain = aead_open(k_req.data(), f[1], with_prefix("VC8Q", kem_ct), f[2]);
+            if (!seen_.insert(replay_key).second) throw VoidError("replayed request");  // after auth
+            if (seen_.size() > 100000) seen_.clear();
+
+            uint8_t status = kError;
+            Secret body;
+            try {
+                std::tie(status, body) = dispatch(plain);
+            } catch (const std::exception& e) {
+                std::cerr << "[node " << id_ << "] request failed: " << e.what() << "\n";
+                status = kError;
+            }
+            Writer w; w.u8(status); w.raw(body.data(), body.size());
+            const Bytes nonce = random_bytes(12);
+            Bytes ct = aead_seal(k_resp.data(), nonce, with_prefix("VC8R", kem_ct),
+                                 w.bytes().data(), w.bytes().size());
+            return {nonce, ct};
+        } catch (const std::exception& e) {
+            std::cerr << "[node " << id_ << "] rejected envelope: " << e.what() << "\n";
+            return {Bytes{'V', 'C', '8', 'E'}};   // no detail leaked to unauthenticated peers
+        }
+    }
+
+private:
+    std::pair<uint8_t, Secret> dispatch(const Secret& plain) {
+        Reader r(plain);
+        const uint8_t type = r.u8();
+        if (type == kStoreShare) return store_share(r);
+        if (type == kDecrypt) return decrypt(r);
+        throw VoidError("unknown message type");
+    }
+
+    std::pair<uint8_t, Secret> store_share(Reader& r) {
+        const std::string session = hex(r.raw(16));
+        const uint8_t x = r.u8();
+        Bytes y = r.blob(32);
+        r.done();
+        if (x != id_ || y.size() != 32) { cleanse(y); throw VoidError("share does not belong to this node"); }
+        if (shares_.count(session)) { cleanse(y); throw VoidError("session already provisioned"); }
+        if (shares_.size() >= 1024) { cleanse(y); throw VoidError("share store full"); }
+        shares_.emplace(session, StoredShare{x, Secret(y.data(), y.size())});
+        cleanse(y);
+        std::cerr << "[node " << id_ << "] stored share for session " << session.substr(0, 8) << "...\n";
+        return {kOk, Secret()};
+    }
+
+    std::pair<uint8_t, Secret> decrypt(Reader& r) {
+        if (!backend_) throw MpcUnavailable("FAIL-CLOSED: node started with --no-mpc");
+        const std::string session = hex(r.raw(16));
+        const Bytes q = r.raw(3);
+        MpcJob job;
+        job.nonce = r.raw(12);
+        job.tag = r.raw(16);
+        job.ct = r.blob(kMaxCt);
+        job.aad = r.blob(kMaxAad);
+        r.done();
+        job.xs = {q[0], q[1], q[2]};
+        auto it = shares_.find(session);
+        if (it == shares_.end()) throw VoidError("no share for session");
+        job.party_index = 3;
+        for (size_t i = 0; i < 3; ++i) if (job.xs[i] == id_) job.party_index = i;
+        if (job.party_index == 3) throw VoidError("this node is not in the requested quorum");
+        job.key_share = &it->second.y;
+
+        std::cerr << "[node " << id_ << "] MPC decrypt, party " << job.party_index << " via "
+                  << backend_->name() << "\n";
+        MpcResult res = backend_->decrypt_aes256_gcm(job);
+        if (!res.authentic) return {kAuthFail, Secret()};
+        if (job.party_index != 0) return {kOk, Secret()};          // only party 0 receives plaintext
+        return {kOk, std::move(res.plaintext)};
+    }
+
+    int id_;
+    std::unique_ptr<RealMPCBackend> backend_;
+    Bytes pub_;
+    Secret sec_;
+    std::map<std::string, StoredShare> shares_;
+    std::unordered_set<std::string> seen_;
+};
+
+int cmd_keygen(const std::map<std::string, std::string>& a) {
+    const int id = std::stoi(need(a, "id"));
+    if (id < 1 || id > 5) throw VoidError("--id must be 1..5");
+    const std::string dir = need(a, "dir");
+    KemKeypair kp = kem_keygen();
+    write_file(key_path(dir, id, "pub"), kp.pub, 0644);
+    write_file(key_path(dir, id, "sec"), Bytes(kp.sec.data(), kp.sec.data() + kp.sec.size()), 0600);
+    std::cout << "wrote " << key_path(dir, id, "pub") << " (distribute to clients out of band)\n"
+              << "pubkey SHA-256: " << hex(sha256(kp.pub)) << "\n";
+    return 0;
+}
+
+int cmd_selftest(const std::map<std::string, std::string>&) {
+    KemKeypair kp = kem_keygen();
+    Channel ch;
+    Secret ss = kem_encaps(kp.pub, ch.kem_ct);
+    Secret a_req, a_resp, b_req, b_resp;
+    derive_channel_keys(ss, ch.kem_ct, kp.pub, a_req, a_resp);
+    Secret ss2 = kem_decaps(ch.kem_ct, kp.sec);
+    derive_channel_keys(ss2, ch.kem_ct, kp.pub, b_req, b_resp);
+    const Bytes nonce = random_bytes(12), msg{1, 2, 3, 4};
+    Bytes sealed = aead_seal(a_req.data(), nonce, {}, msg.data(), msg.size());
+    Secret opened = aead_open(b_req.data(), nonce, {}, sealed);
+    if (opened.size() != 4 || std::memcmp(opened.data(), msg.data(), 4) != 0)
+        throw VoidError("selftest: round trip mismatch");
+    sealed[0] ^= 1;
+    try { aead_open(b_req.data(), nonce, {}, sealed); throw VoidError("selftest: tamper accepted"); }
+    catch (const VoidError& e) { if (std::string(e.what()).find("tamper") != std::string::npos) throw; }
+    std::cout << "[PASS] ML-KEM-768 + HKDF + AES-256-GCM channel round trip, tamper rejected\n";
+    return 0;
+}
+
+int cmd_serve(const std::map<std::string, std::string>& a) {
+    const int id = std::stoi(need(a, "id"));
+    if (id < 1 || id > 5) throw VoidError("--id must be 1..5");
+    (void)kem_ct_len();   // fail closed immediately if liboqs/ML-KEM-768 is unavailable
+
+    std::unique_ptr<RealMPCBackend> backend;
+    if (!a.count("no-mpc")) {
+        MpSpdzConfig cfg;
+        cfg.root = opt(a, "mpc-root", std::getenv("MPSPDZ_ROOT") ? std::getenv("MPSPDZ_ROOT") : "");
+        cfg.program_dir = opt(a, "mpc-program-dir", VOID_MPC_PROGRAM_DIR);
+        cfg.host0 = need(a, "mpc-host0");
+        cfg.base_port = static_cast<uint16_t>(std::stoi(opt(a, "mpc-port", "14000")));
+        cfg.timeout_s = std::stoi(opt(a, "mpc-timeout", "180"));
+        backend = std::make_unique<MpSpdzBackend>(cfg);      // throws MpcUnavailable if not ready
+    } else {
+        std::cerr << "[node " << id << "] WARNING: --no-mpc: shares can be stored, decryption disabled\n";
+    }
+    Node node(id, need(a, "dir"), std::move(backend));
+
+    zmq::context_t ctx(1);
+    zmq::socket_t sock(ctx, zmq::socket_type::rep);
+    sock.set(zmq::sockopt::linger, 0);
+    sock.bind(need(a, "bind"));
+    std::cerr << "[node " << id << "] listening on " << need(a, "bind")
+              << " (ML-KEM-768 envelope, per-request keys)\n";
+    for (;;) {
+        auto frames = recv_frames(sock);
+        if (!frames) continue;
+        send_frames(sock, node.handle(*frames));
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        if (argc < 2) throw VoidError("usage: network_node keygen|serve|selftest [options]");
+        const std::string cmd = argv[1];
+        const auto args = parse_args(argc, argv, 2);
+        if (cmd == "keygen") return cmd_keygen(args);
+        if (cmd == "serve") return cmd_serve(args);
+        if (cmd == "selftest") return cmd_selftest(args);
+        throw VoidError("unknown command: " + cmd);
+    } catch (const std::exception& e) {
+        std::cerr << "ERROR: " << e.what() << "\n";
+        return 1;
+    }
+}
