@@ -1,4 +1,4 @@
-# Void Cipher v7.0: A Prototype for Threshold Cryptography and Crypto-Agility
+# Void Cipher v7.0: A Sovereign Threshold Cryptography Prototype
 
 <div align="center">
 
@@ -189,9 +189,17 @@ does not currently protect this executable against server compromise because no 
 service is implemented. No claim is made that the prototype protects against supply-chain
 attacks, endpoint compromise, or quantum attacks on its underlying primitives. The endpoint
 and the future MPC backend remain trusted components in the proposed architecture.
-`IThresholdMPC` is only a contract; `UnimplementedThresholdMPC` fails closed by throwing,
-and defining `VOID_CIPHER_PRODUCTION_BUILD` intentionally fails compilation until that
-stub is replaced with a reviewed implementation.
+`IThresholdMPC` is a contract only; the repository does not include a configured MPC backend.
+
+### Fail-closed MPC boundary
+
+Fail-closed behavior is a deliberate security control: if the v7 MPC evaluation interface
+is invoked without a configured backend, `UnimplementedThresholdMPC` throws an error rather
+than falling back to collecting shares or reconstructing a key centrally. Defining
+`VOID_CIPHER_PRODUCTION_BUILD` also stops compilation while this stub remains. This avoids
+a silent insecure fallback; it does **not** mean an MPC backend is implemented. There is
+currently no runnable v7 threshold-decryption path, while the separate v6 executable
+continues to run.
 
 ---
 
@@ -435,24 +443,36 @@ educational and must not be used to protect data.
 
 ### Configure and build
 
+**Windows with Visual Studio (multi-configuration generator)**
+
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build
 cmake --build build --config Release
 ```
 
-### Run
+The executable is `.\build\Release\void_cipher.exe`.
 
-**Windows**
+**Windows with MinGW Makefiles (single-configuration generator)**
 
 ```powershell
-.\build\Release\void_cipher.exe
+cmake -S . -B build-single -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
+cmake --build build-single
+.\build-single\void_cipher.exe
 ```
+
+For Ninja, replace `-G "MinGW Makefiles"` with `-G Ninja` (Ninja must be installed).
 
 **Linux**
 
 ```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
 ./build/void_cipher
 ```
+
+For a single-configuration Windows build, the optional demo executable is
+`.\build-single\void_cipher.exe --v7-shamir-demo`; for Visual Studio, use
+`.\build\Release\void_cipher.exe --v7-shamir-demo`.
 
 An empty or invalid build environment should fail explicitly; there is no fallback to
 an insecure pseudo-random source.

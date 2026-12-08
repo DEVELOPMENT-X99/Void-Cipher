@@ -90,7 +90,7 @@
 \section*{Abstract}
 This report presents a cryptographic retrospective on the development of the "Void Cipher" family (versions 1.0 through 4.3). Initially conceived as a positional data-hiding mechanism with claims of Information-Theoretic Security (ITS), the architecture underwent multiple iterations. This document evaluates those designs through the lens of cryptanalysis. We demonstrate that the initial spatial models failed due to the absence of Shannon entropy bounds and the "Mask Neutralization" flaw. We further analyze the intermediate iteration (v3.0): assuming HMAC-SHA256 is a secure PRF, its core keystream generator was theoretically sound. However, the overall construction severely limited the effective randomness per keystream byte by collapsing the 256-bit PRF output into a 20-bit index, suffered from architectural side-channels, and incurred massive computational waste. Version 4.3 abandoned the spatial architecture in favor of a custom educational AEAD construction; it was not a standardized cipher.
 
-\noindent\textit{Status note: This report describes the historical v4.3 implementation. The current v6 record format uses AES-256-GCM through platform providers and retains v5-format decryption for compatibility. The v7.0 material below describes a non-production prototype: its bytewise GF(2^8) Shamir demo reconstructs test data in-process, while MPC, QKD, PUF, and enclave components are not implemented.}
+\noindent\textit{Status note: This report describes the historical v4.3 implementation. The current v6 record format uses AES-256-GCM through platform providers and retains v5-format decryption for compatibility. The v7.0 material below describes a non-production prototype: its bytewise GF(2\textsuperscript{8}) Shamir demo reconstructs test data in-process, while MPC, QKD, PUF, and enclave components are not implemented.}
 
 \section{Introduction and Self-Critique}
 \textit{This document is a self-critique by the original author.}
@@ -116,7 +116,7 @@ The implementation evaluated HMAC-SHA256 (256-bit output) to extract a single by
 \end{critiquebox}
 
 \section{Side-Channel Vulnerabilities}
-The memory access \texttt{qBlock[idx]} was data-dependent. Because \texttt{idx} was derived directly from the secret key, an attacker could observe cache lines to deduce the sequence of indices. In an idealized Prime+Probe model, each access leaks at most $\log_2(512) = 9$ bits. Recovering the 20-bit index required as few as \(\lceil 20/9 \rceil \approx 3\) traceable accesses.
+The memory access \texttt{qBlock[\_idx]} was data-dependent. Because \texttt{idx} was derived directly from the secret key, an attacker could observe cache lines to deduce the sequence of indices. In an idealized Prime+Probe model, each access leaks at most $\log_2(512) = 9$ bits. Recovering the 20-bit index required as few as \(\lceil 20/9 \rceil \approx 3\) traceable accesses.
 
 \section{Historical Architecture (v4.3)}
 The spatial architecture was abandoned. The v4.3 code was a custom AEAD (Encrypt-then-MAC) implementation built from scratch; despite the hardening work described here, it was not a standardized cipher and should not be used in production:
@@ -160,7 +160,7 @@ and operating system are not controlled by the adversary during decryption. Comp
 three shares crosses the Shamir threshold. Compromise of the trusted endpoint or MPC
 implementation is outside the sharing theorem.
 
-\subsection{Shamir 3-of-5: Bytewise GF(2^8)}
+\subsection{Shamir 3-of-5: Bytewise GF(2\textsuperscript{8})}
 Let \(\mathbb{F}_{2^8}\) be the finite field defined by the irreducible polynomial
 \(p(z)=z^8+z^4+z^3+z+1\). For each secret byte \(s\), independently sample
 \(a_1,a_2 \xleftarrow{\$} \mathbb{F}_{2^8}\) and define
@@ -201,7 +201,7 @@ The theorem protects the secret value from fewer than three shares; it does not 
 share integrity, availability, authenticated transport, secure erasure, distributed key
 generation, or threshold evaluation of AES-GCM. A central dealer that knows the original
 secret remains a point of exposure. Shares require authenticated handling, and production
-systems require a reviewed protocol for setup and computation. The GF(2^8) implementation
+systems require a reviewed protocol for setup and computation. The GF(2\textsuperscript{8}) implementation
 is a prototype and has not undergone independent side-channel or cryptographic review.
 
 \subsection{Computational AEAD Is Not Information-Theoretic Security}
@@ -212,6 +212,9 @@ properties into information-theoretic security: an adversary who can recover the
 otherwise break the underlying AEAD is not constrained by the fact that the key was once
 stored as shares. Threshold computation can change key-exposure boundaries, but it does
 not strengthen the primitive against an unbounded computational adversary.
+Accordingly, the prototype makes no unconditional-security claim for encrypted records.
+The perfect-secrecy statement above applies only to fewer than three ideal Shamir shares,
+not to AES-GCM ciphertexts, endpoints, or the complete protocol.
 
 AddressSanitizer and UndefinedBehaviorSanitizer can detect certain memory-safety and
 undefined-behavior defects on exercised paths. They do not prove cryptographic security,
@@ -235,7 +238,7 @@ PQC mechanisms have computational security assumptions, and old records need eit
 compatible reader or explicit re-encryption. No migration policy can restore a key already
 compromised.
 
-\subsection{Endpoints, MPC, and Operational Boundaries}
+\subsection{Root Memory Exposure, Endpoints, and MPC Limits}
 If plaintext is displayed, it exists in readable form at the endpoint. Enclaves may reduce
 exposure to some host software but do not eliminate endpoint, physical, firmware, or
 side-channel risks. The proposed trusted MPC backend is not implemented; its security
@@ -255,7 +258,9 @@ The C++ \texttt{IThresholdMPC} interface defines a future contract, not an imple
 Its \texttt{UnimplementedThresholdMPC} stub fails closed with an exception, and a build
 that defines \texttt{VOID\_CIPHER\_PRODUCTION\_BUILD} is rejected at compile time until
 the stub is replaced. This guard prevents accidental claims of a configured backend; it
-does not validate a replacement implementation.
+does not validate a replacement implementation. Refusing evaluation without a backend is
+a fail-safe against silently falling back to centralized key reconstruction; it also means
+that this repository currently has no runnable v7 threshold-decryption path.
 
 \subsection{Honest Engineering Claims}
 The prototype demonstrates bytewise Shamir arithmetic and exercises a strict version
@@ -370,7 +375,7 @@ Abstract and keywords & 1 \\
 
 \subsection*{7. Implementation}
 \begin{itemize}
-    \item Prototype boundary; the current code includes bytewise GF(2^8) Shamir arithmetic,
+    \item Prototype boundary; the current code includes bytewise GF(2\textsuperscript{8}) Shamir arithmetic,
     a strict version-header helper, and interface-level policy/MPC boundaries.
     \item No production DKG, local share storage, threshold AEAD, or authenticated MPC
     transport is implemented; identify a reviewed protocol before claiming these properties.
