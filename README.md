@@ -34,6 +34,7 @@ docker-compose up --build
 ## Table of Contents
 
 - [Why Void Cipher?](#why-void-cipher)
+- [v8.0 System Requirements](#v80-distributed-architecture---system-requirements)
 - [Abstract](#abstract)
 - [The Void Paradigm](#the-void-paradigm-zero-ram-policy)
 - [Cryptographic Architecture](#cryptographic-architecture)
@@ -50,6 +51,34 @@ docker-compose up --build
 - [Repository Map](#repository-map)
 - [Cite This Work](#cite-this-work)
 - [License](#license)
+
+---
+
+## v8.0 Distributed Architecture - System Requirements
+
+v8.0 adds real networking (ZeroMQ), an ML-KEM-768 handshake (liboqs) and 3-party MPC decryption
+(MP-SPDZ) in `src/network_node.cpp`, `src/network_client.cpp`, `src/mpc_backend.h`, `mpc/void_gcm_decrypt.mpc`.
+The v6/v7 `void_cipher` executable is unchanged. **Status: unaudited research prototype; the MPC program
+is verified only against a Python mock until you complete Section C of [HUMAN_TASKS.md](HUMAN_TASKS.md).**
+
+| Requirement | Version | If missing |
+|---|---|---|
+| Linux (or Docker/WSL2), C++17, CMake >= 3.10 | Ubuntu 24.04 tested | v8 is POSIX-only; CMake refuses on Windows |
+| OpenSSL | >= 3.0 (AES-GCM, HKDF) | build error |
+| ZeroMQ `libzmq` + `cppzmq` | libzmq 4.3.x, cppzmq 4.10 | build error |
+| liboqs (ML-KEM-768) | >= 0.12 | builds, **fails closed at runtime**; nothing is transmitted |
+| MP-SPDZ (`malicious-rep-bin-party.x`) | pinned release | builds, **nodes refuse to decrypt** |
+| `/dev/shm` (tmpfs) | - | nodes refuse; key shares are never written to disk |
+
+```bash
+cmake -S . -B build -DVOID_BUILD_V8=ON -Dliboqs_DIR=/opt/liboqs/lib/cmake/liboqs -DMPSPDZ_ROOT=/opt/MP-SPDZ
+cmake --build build
+```
+
+Security properties: client-to-node traffic is protected by per-request ML-KEM-768 + HKDF + AES-256-GCM
+(mitigates "Store Now, Decrypt Later"); nodes never reconstruct the master key - Lagrange recombination and
+AES-256-GCM verification/decryption run as a Boolean circuit on secret shares inside the MPC. Known
+limitations (party 0 sees plaintext, client-side key split, no client authentication) are listed in HUMAN_TASKS.md.
 
 ---
 

@@ -46,3 +46,65 @@ endif()
 
 add_executable(legacy_v1_flawed legacy/legacy_v1_flawed.cpp)
 set_target_properties(legacy_v1_flawed PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# ============================================================================
+# v8.0 distributed architecture (network_node / network_client). Linux/POSIX only.
+#   cmake -S . -B build -DVOID_BUILD_V8=ON [-DMPSPDZ_ROOT=/opt/MP-SPDZ]
+# ZeroMQ is a hard build dependency. liboqs and MP-SPDZ are discovered here, but if
+# absent the binaries still build and FAIL CLOSED at runtime (see HUMAN_TASKS.md).
+# ============================================================================
+option(VOID_BUILD_V8 "Build v8.0 network_node / network_client (Linux only)" OFF)
+if(VOID_BUILD_V8)
+  if(WIN32)
+    message(FATAL_ERROR "VOID_BUILD_V8 requires Linux/POSIX (use Docker or WSL2).")
+  endif()
+  find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+
+  # --- ZeroMQ (libzmq + cppzmq headers) ---
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(ZMQ REQUIRED IMPORTED_TARGET libzmq)
+  find_path(CPPZMQ_INCLUDE_DIR zmq.hpp HINTS ${ZMQ_INCLUDE_DIRS})
+  if(NOT CPPZMQ_INCLUDE_DIR)
+    message(FATAL_ERROR "cppzmq (zmq.hpp) not found. Install cppzmq-dev (see HUMAN_TASKS.md).")
+  endif()
+
+  # --- liboqs (ML-KEM-768) ---
+  find_package(liboqs CONFIG QUIET)
+  set(VOID_V8_LIBS PkgConfig::ZMQ OpenSSL::Crypto)
+  set(VOID_V8_DEFS "")
+  if(liboqs_FOUND)
+    message(STATUS "liboqs found: ML-KEM-768 handshake enabled")
+    list(APPEND VOID_V8_LIBS OQS::oqs)
+    list(APPEND VOID_V8_DEFS VOID_HAS_LIBOQS=1)
+  else()
+    message(WARNING "liboqs NOT found: v8 binaries will build but FAIL CLOSED at runtime "
+                    "(no ML-KEM => no key material is ever sent). See HUMAN_TASKS.md.")
+  endif()
+
+  # --- MP-SPDZ (driven as a subprocess; located, not linked) ---
+  set(MPSPDZ_ROOT "$ENV{MPSPDZ_ROOT}" CACHE PATH "Path to a built MP-SPDZ checkout")
+  if(MPSPDZ_ROOT AND EXISTS "${MPSPDZ_ROOT}/compile.py" AND
+     EXISTS "${MPSPDZ_ROOT}/malicious-rep-bin-party.x")
+    message(STATUS "MP-SPDZ found at ${MPSPDZ_ROOT}")
+  else()
+    message(WARNING "MP-SPDZ not found/built (need compile.py and malicious-rep-bin-party.x under "
+                    "MPSPDZ_ROOT): nodes will FAIL CLOSED on decrypt. See HUMAN_TASKS.md.")
+  endif()
+
+  foreach(tgt network_node network_client)
+    add_executable(${tgt} src/${tgt}.cpp)
+    target_compile_features(${tgt} PRIVATE cxx_std_17)
+    target_include_directories(${tgt} PRIVATE src ${CPPZMQ_INCLUDE_DIR})
+    target_link_libraries(${tgt} PRIVATE ${VOID_V8_LIBS} Threads::Threads)
+    target_compile_definitions(${tgt} PRIVATE ${VOID_V8_DEFS}
+      VOID_MPC_PROGRAM_DIR="${CMAKE_CURRENT_SOURCE_DIR}/mpc")
+    target_compile_options(${tgt} PRIVATE -Wall -Wextra -O2)
+  endforeach()
+
+  if(BUILD_TESTING)
+    add_test(NAME v8_channel_selftest COMMAND network_node selftest --dir .)
+    if(NOT liboqs_FOUND)
+      set_tests_properties(v8_channel_selftest PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endif()
+endif()
