@@ -71,3 +71,8 @@ network_client decrypt   --dir PUBKEYS --endpoints $EP --record rec.bin
 - [ ] **Availability**: a request that reaches only some quorum nodes makes the others wait until `--mpc-timeout`.
 - [ ] Circuit size limits: plaintext <= 64 B, AAD <= 32 B (per-bit MPC GHASH). Raise only after benchmarking.
 - [ ] Independent security review of everything above. This is an unaudited research prototype.
+
+## G. Docker route (Windows-friendly, dev/test only)
+- [ ] `docker compose -f docker-compose.v8.yml up -d --build` (first build compiles MP-SPDZ: long)
+- [ ] Confirm `MPSPDZ_REF` in `Dockerfile.v8` is the MP-SPDZ release you intend to pin, then redo Section C inside the container.
+- [ ] Client steps are in the header of `docker-compose.v8.yml`. The shared `pubkeys` volume replaces out-of-band key pinning: do NOT reuse this setup in production.
