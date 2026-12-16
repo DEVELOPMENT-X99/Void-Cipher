@@ -2366,7 +2366,41 @@ private:
 } // namespace v7
 } // namespace void_cipher
 
+// --network-mode: switch from the in-process LocalMPCSimulator (unchanged) to the real
+// networked path by delegating to void_client (ZeroMQ + ML-KEM-768 + MP-SPDZ).
+#if defined(_WIN32)
+static int run_network_mode(int, char**) {
+    std::cerr << "[NETWORK MODE FAIL-CLOSED] void_client is POSIX-only; run it in Docker/WSL2.\n"
+                 "HUMAN ACTION REQUIRED: docker build -f Dockerfile.v8 -t void-v8 .\n";
+    return 1;
+}
+#else
+#include <filesystem>
+#include <unistd.h>
+static int run_network_mode(int argc, char** argv) {
+    std::error_code ec;
+    const std::filesystem::path client =
+        std::filesystem::read_symlink("/proc/self/exe", ec).parent_path() / "void_client";
+    if (ec || !std::filesystem::exists(client)) {
+        std::cerr << "[NETWORK MODE FAIL-CLOSED] void_client not found next to void_cipher.\n"
+                     "HUMAN ACTION REQUIRED: cmake -S . -B build -DVOID_BUILD_V8=ON && cmake --build build\n";
+        return 1;
+    }
+    std::vector<std::string> args{client.string()};
+    for (int i = 2; i < argc; ++i) args.emplace_back(argv[i]);
+    std::vector<char*> cargs;
+    for (auto& a : args) cargs.push_back(a.data());
+    cargs.push_back(nullptr);
+    execv(client.c_str(), cargs.data());
+    std::cerr << "[NETWORK MODE FAIL-CLOSED] cannot execute void_client: " << std::strerror(errno) << "\n";
+    return 1;
+}
+#endif
+
 int main(int argc, char* argv[]) {
+    if (argc >= 2 && std::string(argv[1]) == "--network-mode") {
+        return run_network_mode(argc, argv);
+    }
     if (argc == 2 && std::string(argv[1]) == "--v7-mpc-demo") {
         try {
             return run_threshold_mpc_demo();

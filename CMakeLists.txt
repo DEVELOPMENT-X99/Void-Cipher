@@ -28,6 +28,7 @@ else()
 endif()
 
 if(BUILD_TESTING)
+  add_test(NAME void_cipher_builtin_suite COMMAND void_cipher)
   if(VOID_CIPHER_MLKEM_ENABLED)
     add_test(NAME networked_mpc_mlkem COMMAND void_cipher --v7-network-demo)
   else()
@@ -56,7 +57,7 @@ set_target_properties(legacy_v1_flawed PROPERTIES EXCLUDE_FROM_ALL TRUE)
 option(VOID_BUILD_V8 "Build v8.0 network_node / network_client (Linux only)" OFF)
 if(VOID_BUILD_V8)
   if(WIN32)
-    message(FATAL_ERROR "VOID_BUILD_V8 requires Linux/POSIX (use Docker or WSL2).")
+    message(FATAL_ERROR "HUMAN ACTION REQUIRED: build v8 targets in Docker/WSL2 (docker build -f Dockerfile.v8 -t void-v8 .)")
   endif()
   find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 
@@ -99,10 +100,17 @@ if(VOID_BUILD_V8)
     target_compile_definitions(${tgt} PRIVATE ${VOID_V8_DEFS}
       VOID_MPC_PROGRAM_DIR="${CMAKE_CURRENT_SOURCE_DIR}/mpc")
     target_compile_options(${tgt} PRIVATE -Wall -Wextra -O2)
+    # Phase 1 names: void_node / void_client (same binary, copied next to the original)
+    string(REPLACE "network_" "void_" alias ${tgt})
+    add_custom_command(TARGET ${tgt} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:${tgt}> $<TARGET_FILE_DIR:${tgt}>/${alias})
   endforeach()
 
   if(BUILD_TESTING)
     add_test(NAME v8_channel_selftest COMMAND network_node selftest --dir .)
+    add_test(NAME v8_phase1_network
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/v8_phase1_network_test.sh
+              $<TARGET_FILE_DIR:network_node> $<TARGET_FILE:void_cipher>)
     if(NOT liboqs_FOUND)
       set_tests_properties(v8_channel_selftest PROPERTIES WILL_FAIL TRUE)
     endif()

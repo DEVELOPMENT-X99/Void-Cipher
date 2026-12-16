@@ -33,7 +33,10 @@ RUN cd /opt/MP-SPDZ && for i in 1 2 3 4 5 6 7 8 9 10; do \
       echo "submodule retry $i"; sleep 20; done; \
     git submodule status --recursive | grep -v '^ ' && exit 1 || true
 RUN cd /opt/MP-SPDZ && make -j"$(nproc)" setup
-RUN apt-get update && apt-get install -y --no-install-recommends libboost-filesystem-dev libboost-iostreams-dev libboost-system-dev && rm -rf /var/lib/apt/lists/*
+# Added AFTER the cached MP-SPDZ layers on purpose (keeps the long clone/submodule layers cached).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libboost-filesystem-dev libboost-iostreams-dev libboost-system-dev \
+ && rm -rf /var/lib/apt/lists/*
 RUN cd /opt/MP-SPDZ && make -j"$(nproc)" malicious-rep-bin-party.x
 ENV MPSPDZ_ROOT=/opt/MP-SPDZ
 
