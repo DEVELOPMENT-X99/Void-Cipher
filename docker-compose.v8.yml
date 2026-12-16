@@ -1,0 +1,63 @@
+# Void Cipher v8.0 - 5 nodes + client on a private network (DEV/TEST ONLY).
+#   docker compose -f docker-compose.v8.yml up -d --build
+#   docker compose -f docker-compose.v8.yml run --rm client bash
+# Inside the client container:
+#   EP=1=tcp://node1:5561,2=tcp://node2:5562,3=tcp://node3:5563,4=tcp://node4:5564,5=tcp://node5:5565
+#   echo "hello void v8" > m.txt
+#   network_client provision --dir /pubkeys --endpoints $EP --in m.txt --record-out /tmp/rec.bin --aad ctx
+#   network_client decrypt   --dir /pubkeys --endpoints $EP --record /tmp/rec.bin
+# Node ports are NOT published to the host; only the compose network can reach them.
+x-node: &node
+  image: void-v8          # built ONCE by node1 (or: docker build -f Dockerfile.v8 -t void-v8 .)
+  networks: [void_v8]
+  ulimits:
+    memlock: -1          # lets the node mlock key-share memory
+  restart: "no"
+
+services:
+  node1:
+    <<: *node
+    build:
+      context: .
+      dockerfile: Dockerfile.v8
+    container_name: void_v8_node1
+    environment: [NODE_ID=1]
+    volumes: [node1_keys:/keys, pubkeys:/pubkeys]
+  node2:
+    <<: *node
+    container_name: void_v8_node2
+    environment: [NODE_ID=2]
+    volumes: [node2_keys:/keys, pubkeys:/pubkeys]
+  node3:
+    <<: *node
+    container_name: void_v8_node3
+    environment: [NODE_ID=3]
+    volumes: [node3_keys:/keys, pubkeys:/pubkeys]
+  node4:
+    <<: *node
+    container_name: void_v8_node4
+    environment: [NODE_ID=4]
+    volumes: [node4_keys:/keys, pubkeys:/pubkeys]
+  node5:
+    <<: *node
+    container_name: void_v8_node5
+    environment: [NODE_ID=5]
+    volumes: [node5_keys:/keys, pubkeys:/pubkeys]
+  client:
+    image: void-v8
+    depends_on: [node1, node2, node3, node4, node5]
+    networks: [void_v8]
+    volumes: [pubkeys:/pubkeys:ro]
+    command: ["sleep", "infinity"]
+    profiles: ["client"]
+
+networks:
+  void_v8: {}
+
+volumes:
+  pubkeys:
+  node1_keys:
+  node2_keys:
+  node3_keys:
+  node4_keys:
+  node5_keys:
