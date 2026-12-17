@@ -30,20 +30,21 @@ never a weaker fallback. Work through this list top to bottom. Linux/Docker only
 - [ ] `cmake --build build` - CMake must print **no** "NOT found" warnings.
 - [ ] `./build/network_node selftest --dir .` prints `[PASS] ML-KEM-768 ...`
 
-## C. MANDATORY verification of the MPC program (not verifiable in the authoring environment)
-`mpc/void_gcm_decrypt.mpc` was checked **only against a Python mock** of the MP-SPDZ types
-(Lagrange recombination, GHASH, CTR and tag logic match OpenSSL AES-GCM, tampered tag releases nothing).
-These MP-SPDZ-specific details are **unverified** and must be confirmed against your pinned version:
-- [ ] `sbit.get_input_from(player)` and `sbit(0)/sbit(1)` constants; `sbitvec.from_vec(...)`/`.v`
-- [ ] `Circuit('aes_256')` calling convention and **bit order** (`BRISTOL_MSB_FIRST` flag in the .mpc)
-- [ ] `print_ln('%s', bit.reveal())` output for binary types (backend parses `VC_OK` / `VC_B` lines)
-- [ ] `Player-Data/Input-Binary-P<i>-0` is read as whitespace-separated 0/1 text (else adapt `append_bits`)
-- [ ] Party flags `-N 3 -p <i> -h <host0> -pn <port>` for `malicious-rep-bin-party.x`
-- [ ] Known-answer test: run `provision` + `decrypt` (Section E) on 3 hosts and confirm the plaintext
-      equals the input. A wrong bit order/format shows up as `GCM authentication failed` (safe failure).
-- [ ] Compile + run time for your max size (`kMaxCt=64`, `kMaxAad=32` in `src/void_common.h`) is acceptable.
+## C. MPC verification status
+Verified in the authoring sandbox on **MP-SPDZ v0.4.4**, `malicious-rep-bin-party.x`, 3 local parties
+(`tests/v8_phase2_mpc_test.py`): exact plaintext vs OpenSSL AES-GCM (16/24/40-byte records), tampered tag
+releases nothing, master key never found in node/MPC-party memory. Real runs corrected these details
+(already fixed in code): no `-N` flag; input file is `Player-Data/Input-P<i>-0`; only party 0 prints
+outputs; AES circuit bit order follows `Programs/Source/aes_circuit.mpc`.
+- [ ] Re-run on YOUR build: `ctest --test-dir build -R v8_phase2 --output-on-failure` (Docker: see Section G).
+- [ ] If `clang++` fails with `invalid feature combination: +avx10.1-256`, add
+      `ARCH = -mavx2 -maes -mpclmul -msse4.1 -mbmi2` to `$MPSPDZ_ROOT/CONFIG.mine` and rebuild.
+- [ ] Run `Scripts/setup-ssl.sh 3` in MP-SPDZ once (TLS between parties). Docker image does it (DEV keys only).
+- [ ] Memory scanning is a regression check, not a proof. Independent review of the MPC program is still required.
+- [ ] Compile + run time for your max size (`kMaxCt=64`, `kMaxAad=32`) is acceptable (24 B record: ~2 s on 1 core).
 
 ## D. Keys and identity
+- [ ] **Phase 3 changed the node key format** (hybrid X25519 + ML-KEM-768, 1216-byte public key). Delete old `node*.kem.*` files and run `docker compose -f docker-compose.v8.yml down -v` before reusing a setup.
 - [ ] On each node host `i`: `network_node keygen --id i --dir /secure/dir` (secret key is mode 0600).
 - [ ] Copy every `node<i>.kem.pub` to the client **out of band**; compare the printed SHA-256 fingerprints
       by a second channel. These pinned keys are the only node authentication (ML-KEM does not authenticate).
@@ -74,5 +75,5 @@ network_client decrypt   --dir PUBKEYS --endpoints $EP --record rec.bin
 
 ## G. Docker route (Windows-friendly, dev/test only)
 - [ ] `docker compose -f docker-compose.v8.yml up -d --build` (first build compiles MP-SPDZ: long)
-- [ ] Confirm `MPSPDZ_REF` in `Dockerfile.v8` is the MP-SPDZ release you intend to pin, then redo Section C inside the container.
+- [ ] `MPSPDZ_REF=v0.4.4` is the version Phase 2 was verified on; keep it unless you re-run Section C.
 - [ ] Client steps are in the header of `docker-compose.v8.yml`. The shared `pubkeys` volume replaces out-of-band key pinning: do NOT reuse this setup in production.

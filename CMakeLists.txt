@@ -106,7 +106,22 @@ if(VOID_BUILD_V8)
       COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:${tgt}> $<TARGET_FILE_DIR:${tgt}>/${alias})
   endforeach()
 
+  # Test-only client that can export key/shares for the memory-isolation test (never installed).
+  add_executable(void_client_testhooks src/network_client.cpp)
+  target_compile_features(void_client_testhooks PRIVATE cxx_std_17)
+  target_include_directories(void_client_testhooks PRIVATE src ${CPPZMQ_INCLUDE_DIR})
+  target_link_libraries(void_client_testhooks PRIVATE ${VOID_V8_LIBS} Threads::Threads)
+  target_compile_definitions(void_client_testhooks PRIVATE ${VOID_V8_DEFS} VOID_TEST_HOOKS=1
+    VOID_MPC_PROGRAM_DIR="${CMAKE_CURRENT_SOURCE_DIR}/mpc")
   if(BUILD_TESTING)
+    if(MPSPDZ_ROOT AND EXISTS "${MPSPDZ_ROOT}/malicious-rep-bin-party.x" AND liboqs_FOUND)
+      add_test(NAME v8_phase2_mpc_isolation
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/v8_phase2_mpc_test.py
+                $<TARGET_FILE_DIR:network_node> ${MPSPDZ_ROOT})
+      set_tests_properties(v8_phase2_mpc_isolation PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+    else()
+      message(STATUS "HUMAN ACTION REQUIRED: set -DMPSPDZ_ROOT=<built MP-SPDZ> and install liboqs to enable v8_phase2_mpc_isolation")
+    endif()
     add_test(NAME v8_channel_selftest COMMAND network_node selftest --dir .)
     add_test(NAME v8_phase1_network
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/v8_phase1_network_test.sh

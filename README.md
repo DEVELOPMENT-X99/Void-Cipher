@@ -75,7 +75,7 @@ cmake -S . -B build -DVOID_BUILD_V8=ON -Dliboqs_DIR=/opt/liboqs/lib/cmake/liboqs
 cmake --build build
 ```
 
-Security properties: client-to-node traffic is protected by per-request ML-KEM-768 + HKDF + AES-256-GCM
+Security properties: client-to-node traffic is protected by per-request hybrid X25519 + ML-KEM-768 + HKDF + AES-256-GCM
 (mitigates "Store Now, Decrypt Later"); nodes never reconstruct the master key - Lagrange recombination and
 AES-256-GCM verification/decryption run as a Boolean circuit on secret shares inside the MPC. Known
 limitations (party 0 sees plaintext, client-side key split, no client authentication) are listed in HUMAN_TASKS.md.

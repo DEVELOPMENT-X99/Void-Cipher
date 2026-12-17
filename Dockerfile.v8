@@ -38,20 +38,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-filesystem-dev libboost-iostreams-dev libboost-system-dev \
  && rm -rf /var/lib/apt/lists/*
 RUN cd /opt/MP-SPDZ && make -j"$(nproc)" malicious-rep-bin-party.x
+# DEV ONLY: one shared TLS CA/keys for the 3 MPC parties, baked into the image so every container
+# trusts the same certificates. Production: per-party keys distributed out of band.
+RUN cd /opt/MP-SPDZ && Scripts/setup-ssl.sh 3
 ENV MPSPDZ_ROOT=/opt/MP-SPDZ
 
 # Void Cipher v8
 WORKDIR /app
 COPY . .
+ARG RUN_TESTS=1
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVOID_BUILD_V8=ON \
       -Dliboqs_DIR=/opt/liboqs/lib/cmake/liboqs -DMPSPDZ_ROOT=/opt/MP-SPDZ \
- && cmake --build build --target network_node network_client \
+ && cmake --build build \
  && ./build/network_node selftest --dir . \
  # fetch the Bristol aes_256 circuit now so nodes do not need internet at run time
  && cd /opt/MP-SPDZ && cp /app/mpc/void_gcm_decrypt.mpc Programs/Source/ \
  && python3 compile.py -B 32 void_gcm_decrypt 16 4 1 3 5
 
 ENV PATH=/app/build:$PATH
+# Full test suite inside the image (hybrid KEM, network, real MPC + isolation). Skip: --build-arg RUN_TESTS=0
+RUN if [ "$RUN_TESTS" = "1" ]; then ctest --test-dir /app/build --output-on-failure; fi
+
 COPY docker/v8-entrypoint.sh /usr/local/bin/v8-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/v8-entrypoint.sh && chmod +x /usr/local/bin/v8-entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/v8-entrypoint.sh"]

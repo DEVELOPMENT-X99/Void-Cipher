@@ -5,14 +5,13 @@
 # Party p inputs (bits as 0/1 tokens, LSB-first per byte), in this order:
 #   its Shamir share (32 B) | nonce (12 B) | ciphertext | tag (16 B) | AAD | [party 0: output pad]
 # Public outputs: VC_OK <bit>, then VC_B <bit> for every masked plaintext bit.
-# UNVERIFIED against a live MP-SPDZ install: see HUMAN_TASKS.md (known-answer test).
+# Verified on MP-SPDZ v0.4.4 (malicious-rep-bin-party.x, 3 local parties) against OpenSSL AES-GCM.
 from Compiler.GC.types import sbit, sbitvec
 from circuit import Circuit
 
 CT_LEN = int(program.args[1])
 AAD_LEN = int(program.args[2])
 XS = [int(a) for a in program.args[3:6]]
-BRISTOL_MSB_FIRST = True   # bit order of the Bristol Fashion AES circuits; KAT confirms it
 
 # ---------------- public GF(2^8) helpers (compile time only) ----------------
 def gf_mul(a, b):
@@ -70,16 +69,16 @@ def msb_first(byte):
     return list(reversed(byte))
 
 def flat(byte_list):
+    # MP-SPDZ Circuit convention (see Programs/Source/aes_circuit.mpc): a block is a big-endian
+    # integer and wire 0 is its least significant bit => last byte first, LSB-first inside a byte.
     bits = []
-    for b in byte_list:
-        bits += msb_first(b) if BRISTOL_MSB_FIRST else b
+    for b in reversed(byte_list):
+        bits += b
     return bits
 
 def unflat(bits):
-    out = []
-    for i in range(0, len(bits), 8):
-        chunk = bits[i:i + 8]
-        out.append(list(reversed(chunk)) if BRISTOL_MSB_FIRST else chunk)
+    out = [bits[i:i + 8] for i in range(0, len(bits), 8)]
+    out.reverse()
     return out
 
 def const_byte(v):

@@ -49,7 +49,7 @@ struct MpcJob {
 };
 
 struct MpcResult {
-    bool authentic = false;          // GCM tag verified inside the MPC
+    bool authentic = false;          // GCM tag verdict; only party 0 learns it (others: "ran to completion")
     Secret plaintext;                // filled only for party_index == 0 and authentic == true
 };
 
@@ -212,14 +212,14 @@ public:
             random_fill(pad.data(), pad.size());
             detail::append_bits(tokens, pad.data(), pad.size());
         }
-        const std::string link = cfg_.root + "/Player-Data/Input-Binary-P" +
+        const std::string link = cfg_.root + "/Player-Data/Input-P" +
                                  std::to_string(j.party_index) + "-0";
         std::string out;
         {
             detail::ScopedInputFile input(link, tokens);
             OPENSSL_cleanse(tokens.data(), tokens.size());
             const int rc = detail::run_child(
-                {cfg_.root + "/" + cfg_.party_binary, "-N", "3", "-p", std::to_string(j.party_index),
+                {cfg_.root + "/" + cfg_.party_binary, "-p", std::to_string(j.party_index),
                  "-h", cfg_.host0, "-pn", std::to_string(cfg_.base_port), prog},
                 cfg_.root, cfg_.timeout_s, &out);
             if (rc != 0) throw VoidError("MPC party exited with status " + std::to_string(rc));
@@ -269,9 +269,11 @@ private:
             if (tag == "VC_OK" && (in >> v)) ok = v;
             else if (tag == "VC_B" && (in >> v)) bits.push_back(static_cast<uint8_t>(v & 1));
         }
+        // MP-SPDZ prints public outputs on party 0 only; other parties just run to completion.
+        if (j.party_index != 0) { r.authentic = true; return r; }   // verdict is party 0's
         if (ok != 0 && ok != 1) throw VoidError("MPC output missing authentication verdict");
         r.authentic = (ok == 1);
-        if (!r.authentic || j.party_index != 0) return r;
+        if (!r.authentic) return r;
         if (bits.size() != j.ct.size() * 8) throw VoidError("MPC output has unexpected length");
         r.plaintext = Secret(j.ct.size());
         for (size_t i = 0; i < j.ct.size(); ++i) {
