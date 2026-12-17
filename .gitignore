@@ -67,6 +67,16 @@ vcpkg_installed/
 Testing/
 .cache/
 
-*.kem.sec
 
+# secrets and per-deployment material (never commit)
 *.kem.sec
+*.pem
+*.key
+Player-Data/
+keys/
+
+# python / editors
+__pycache__/
+*.pyc
+.vscode/
+.idea/
