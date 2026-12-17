@@ -77,3 +77,12 @@ network_client decrypt   --dir PUBKEYS --endpoints $EP --record rec.bin
 - [ ] `docker compose -f docker-compose.v8.yml up -d --build` (first build compiles MP-SPDZ: long)
 - [ ] `MPSPDZ_REF=v0.4.4` is the version Phase 2 was verified on; keep it unless you re-run Section C.
 - [ ] Client steps are in the header of `docker-compose.v8.yml`. The shared `pubkeys` volume replaces out-of-band key pinning: do NOT reuse this setup in production.
+
+## H. Phase 4 hardening status (`ctest -R "forbidden|checklist"`)
+- Verified: CSPRNG-only, nonce-reuse guard (v6/v7 and v8), key zeroization, key cryptoperiod enforced (default 90 days,
+  `network_node keygen --cryptoperiod-days N`; expired or metadata-less keys are refused), no downgrade, AEAD-only,
+  uniform error replies, hybrid X25519 + ML-KEM-768, forbidden-pattern gate that fails CI.
+- [ ] HUMAN ACTION REQUIRED: provide a concrete `PolicyVerifier` (v7 policy signatures) that validates against a trusted root,
+      e.g. ML-DSA or Ed25519 trust anchor. Today only the fail-closed interface exists; no signature scheme is implemented.
+- [ ] Rotate node keys before expiry: re-run `keygen`, redistribute `*.kem.pub` and `*.kem.meta` out of band.
+- [ ] The pattern gate scans `src/`, `mpc/`, `tests/`, `docker/`; `legacy/` is excluded (intentionally flawed v1).

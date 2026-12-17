@@ -89,6 +89,7 @@ std::vector<Call> send_all(zmq::context_t& ctx, const std::string& dir,
     for (const auto& [id, req] : reqs) {
         auto ep = eps.find(id);
         if (ep == eps.end()) throw VoidError("no endpoint for node " + std::to_string(id));
+        check_key_meta(dir + "/node" + std::to_string(id) + ".kem.meta");          // cryptoperiod
         const Bytes pub = read_file(dir + "/node" + std::to_string(id) + ".kem.pub");  // pinned
         Call c{id, {}, std::make_unique<zmq::socket_t>(ctx, zmq::socket_type::req)};
         c.sock->set(zmq::sockopt::linger, 0);
@@ -117,7 +118,7 @@ int cmd_provision(const std::map<std::string, std::string>& a) {
 
     Record rec;
     rec.session = random_bytes(16);
-    rec.nonce = random_bytes(12);
+    rec.nonce = fresh_nonce12();
     rec.aad = Bytes(aad_s.begin(), aad_s.end());
 
     std::vector<std::pair<int, std::pair<MsgType, Bytes>>> reqs;

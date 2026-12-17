@@ -29,6 +29,14 @@ endif()
 
 if(BUILD_TESTING)
   add_test(NAME void_cipher_builtin_suite COMMAND void_cipher)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_FOUND)
+    # Phase 4: forbidden-pattern gate (rand(), ECB, MD5, SHA-1, CBC/CTR, hard-coded keys). CI fails on a hit.
+    add_test(NAME forbidden_patterns_scanner_selftest
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/forbidden_patterns_test.py --selftest)
+    add_test(NAME forbidden_patterns_gate
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/forbidden_patterns_test.py ${CMAKE_CURRENT_SOURCE_DIR})
+  endif()
   if(VOID_CIPHER_MLKEM_ENABLED)
     add_test(NAME networked_mpc_mlkem COMMAND void_cipher --v7-network-demo)
   else()
@@ -122,6 +130,10 @@ if(VOID_BUILD_V8)
     else()
       message(STATUS "HUMAN ACTION REQUIRED: set -DMPSPDZ_ROOT=<built MP-SPDZ> and install liboqs to enable v8_phase2_mpc_isolation")
     endif()
+    add_test(NAME crypto_hardening_checklist
+      COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/crypto_hardening_checklist.py
+              ${CMAKE_CURRENT_SOURCE_DIR} $<TARGET_FILE_DIR:network_node>)
+    set_tests_properties(crypto_hardening_checklist PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME v8_channel_selftest COMMAND network_node selftest --dir .)
     add_test(NAME v8_phase1_network
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/v8_phase1_network_test.sh

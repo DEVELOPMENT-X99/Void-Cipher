@@ -19,6 +19,7 @@
 #include <future>
 #include <mutex>
 #include <thread>
+#include <set>
 
 #if defined(VOID_CIPHER_HAS_MLKEM)
 #include <openssl/err.h>
@@ -62,6 +63,17 @@ inline bool secure_random(uint8_t* buf, size_t len) {
 // ============================================================================
 // 2. SECURE MEMORY WIPING
 // ============================================================================
+// CWE-323/329: every randomly generated AES-GCM nonce is recorded; a repeat is fatal (guards
+// against a stuck/duplicated RNG). Capped to bound memory; 96-bit random collisions are negligible.
+inline void register_fresh_nonce(const uint8_t* nonce, size_t len) {
+    static std::mutex m;
+    static std::set<std::string> seen;
+    std::lock_guard<std::mutex> lock(m);
+    if (seen.size() >= (1u << 20)) seen.clear();
+    if (!seen.insert(std::string(reinterpret_cast<const char*>(nonce), len)).second)
+        throw std::runtime_error("AES-GCM nonce reuse detected; refusing to encrypt.");
+}
+
 inline void secure_clear(std::vector<uint8_t>& v) {
     if (!v.empty()) {
         #if defined(_WIN32)
@@ -559,6 +571,7 @@ public:
         std::array<uint8_t, 12> nonce{};
         if (!secure_random(nonce.data(), nonce.size()))
             throw std::runtime_error("CSPRNG failed while generating a 96-bit nonce.");
+        register_fresh_nonce(nonce.data(), nonce.size());
         return encrypt_with_nonce(plaintext, aad, nonce.data());
     }
 
@@ -702,6 +715,8 @@ std::vector<uint8_t> openssl_aes_gcm_encrypt_raw(
         std::memcpy(nonce.data(), fixed_nonce, nonce.size());
     } else if (!secure_random(nonce.data(), nonce.size())) {
         throw std::runtime_error("CSPRNG failed while generating an AES-GCM nonce.");
+    } else {
+        register_fresh_nonce(nonce.data(), nonce.size());
     }
 
     struct ContextDeleter {
@@ -2532,6 +2547,17 @@ int main(int argc, char* argv[]) {
         }
         if (!wrong_key_rejected) throw std::runtime_error("Wrong-key decrypt unexpectedly succeeded.");
         std::cout << "[PASS] Wrong master key rejected\n";
+
+        {   // Phase 4: nonce uniqueness guard (CWE-323/329)
+            std::vector<uint8_t> n1 = VoidCipher::encrypt(plaintext, masterKey, aad);
+            std::vector<uint8_t> n2 = VoidCipher::encrypt(plaintext, masterKey, aad);
+            if (n1.size() < 13 || n2.size() < 13 || std::memcmp(n1.data() + 1, n2.data() + 1, 12) == 0)
+                throw std::runtime_error("Two encryptions reused the same AES-GCM nonce.");
+            bool reuse_blocked = false;
+            try { register_fresh_nonce(n1.data() + 1, 12); } catch (const std::runtime_error&) { reuse_blocked = true; }
+            if (!reuse_blocked) throw std::runtime_error("Nonce reuse guard did not fire.");
+            std::cout << "[PASS] AES-GCM nonce uniqueness guard\n";
+        }
 
         std::vector<uint8_t> benchmark_plaintext(1024 * 1024, 0xA5);
         auto start = std::chrono::steady_clock::now();
