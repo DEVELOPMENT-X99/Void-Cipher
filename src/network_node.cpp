@@ -3,11 +3,13 @@
 //   network_node serve  --id N --bind tcp://0.0.0.0:556N --dir KEYDIR
 //                       --mpc-root MPSPDZ --mpc-program-dir DIR --mpc-host0 HOST [--mpc-port P]
 //                       [--mpc-timeout S] [--no-mpc]
-//   network_node selftest --dir KEYDIR            (ML-KEM + AEAD channel round trip)
+//   network_node selftest --dir KEYDIR            (hybrid KEM, channel, enclave interface checks)
+//   network_node enclave-check [--allow-software-enclave]   (fail-closed unless the flag is given)
 //
 // A node stores ONE Shamir share (in locked RAM only) and takes part in the 3-party
 // MPC decryption. It never reconstructs the master key.
 
+#include "enclave.h"
 #include "mpc_backend.h"
 
 #include <filesystem>
@@ -25,7 +27,7 @@ std::map<std::string, std::string> parse_args(int argc, char** argv, int first) 
         std::string k = argv[i];
         if (k.rfind("--", 0) != 0) throw VoidError("unexpected argument: " + k);
         k = k.substr(2);
-        if (k == "no-mpc") { a[k] = "1"; continue; }
+        if (k == "no-mpc" || k == "allow-software-enclave") { a[k] = "1"; continue; }
         if (i + 1 >= argc) throw VoidError("missing value for --" + k);
         a[k] = argv[++i];
     }
@@ -239,6 +241,30 @@ int cmd_selftest(const std::map<std::string, std::string>&) {
     if (!(r1 == r2 && r2 == r3 && r3 == r4 && r1.size() == 1)) throw VoidError("selftest: error replies are distinguishable");
     std::filesystem::remove_all(d);
     std::cout << "[PASS] malformed, forged and tampered requests get identical error replies\n";
+
+    // 9. enclave interface: fail-closed by default; software fallback seals but never attests
+    try { make_enclave(false); throw VoidError("selftest: enclave created without the explicit flag"); }
+    catch (const EnclaveUnavailable& e) { if (std::string(e.what()).find("HUMAN ACTION REQUIRED") == std::string::npos) throw VoidError("selftest: missing human-action message"); }
+    auto enc = make_enclave(true);
+    Secret blobsrc(reinterpret_cast<const uint8_t*>("share-bytes"), 11);
+    Bytes blob = enc->seal(blobsrc, "share/1");
+    Secret back = enc->unseal(blob, "share/1");
+    if (back.size() != 11 || std::memcmp(back.data(), "share-bytes", 11) != 0) throw VoidError("selftest: enclave round trip mismatch");
+    bool bad_label = false, bad_tamper = false, no_attest = false;
+    try { enc->unseal(blob, "share/2"); } catch (const VoidError&) { bad_label = true; }
+    blob.back() ^= 1;
+    try { enc->unseal(blob, "share/1"); } catch (const VoidError&) { bad_tamper = true; }
+    try { enc->attest(random_bytes(16)); } catch (const EnclaveUnavailable&) { no_attest = true; }
+    if (!bad_label || !bad_tamper || !no_attest) throw VoidError("selftest: enclave fail-closed behaviour broken");
+    if (enc->hardware_backed()) throw VoidError("selftest: software enclave claims hardware backing");
+    std::cout << "[PASS] enclave interface: fail-closed by default; software fallback seals, never attests, claims no hardware\n";
+    return 0;
+}
+
+int cmd_enclave_check(const std::map<std::string, std::string>& a) {
+    auto e = make_enclave(a.count("allow-software-enclave") != 0);   // throws EnclaveUnavailable by default
+    std::cerr << "WARNING: using " << e->name() << "; hardware_backed=" << (e->hardware_backed() ? "yes" : "no") << "\n";
+    try { e->attest(random_bytes(16)); } catch (const EnclaveUnavailable& ex) { std::cerr << ex.what() << "\n"; }
     return 0;
 }
 
@@ -284,6 +310,7 @@ int main(int argc, char** argv) {
         if (cmd == "keygen") return cmd_keygen(args);
         if (cmd == "serve") return cmd_serve(args);
         if (cmd == "selftest") return cmd_selftest(args);
+        if (cmd == "enclave-check") return cmd_enclave_check(args);
         throw VoidError("unknown command: " + cmd);
     } catch (const std::exception& e) {
         std::cerr << "ERROR: " << e.what() << "\n";

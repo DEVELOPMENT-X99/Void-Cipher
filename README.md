@@ -33,8 +33,8 @@
 | 2 | Real 3-party MPC decryption (MP-SPDZ), key never reconstructed | Done, tested in Docker |
 | 3 | Hybrid X25519 + ML-KEM-768 handshake | Done, tested in Docker |
 | 4 | Crypto hardening and automated forbidden-pattern gate | Done, tested in Docker (v7 policy signature verifier still missing) |
-| 5 | Enclave interface (fail-closed, no SGX claim) | Next |
-| 6 | Benchmarks and formal protocol model | Next |
+| 5 | Enclave interface (fail-closed, no SGX/TrustZone claim) | Done (interface only; no hardware backend exists) |
+| 6 | Benchmarks, sanitizer CI, formal model (Tamarin) | Done in the authoring sandbox; re-run on your side |
 
 ## Quick start (v8, Docker)
 
@@ -55,6 +55,18 @@ network_client decrypt   --dir /pubkeys --endpoints $EP --record /tmp/rec.bin
 
 The original v7 single-process simulator is still available with `docker-compose up --build` (file `docker-compose.yml`).
 Architecture and protocol details: [docs/ARCHITECTURE-v8.md](docs/ARCHITECTURE-v8.md).
+Benchmarks: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Formal model: [formal/](formal/README.md).
+
+### Threat model gap: memory exposure and hardware enclaves
+
+The node keeps its Shamir share in locked process RAM, and the MPC keeps the key only as secret-shared bits. An attacker
+with **root on a node host** (or its hypervisor, or a cold-boot / DMA capability) can still read that node's own share and
+its MPC state. Splitting across three parties means one compromised node is not enough, but two colluding or compromised
+nodes in the MPC quorum are outside the protocol's guarantee, and the system makes no claim against a compromised host OS.
+`src/enclave.h` defines the `IEnclave` interface (init, seal, unseal, attest) so a hardware backend can later close this gap.
+**No SGX, TrustZone or SEV backend exists and none is claimed.** The only implementation is a software fallback that
+fails closed unless `--allow-software-enclave` is passed, gives no protection against root, and can never attest.
+HUMAN ACTION REQUIRED: SGX/TrustZone SDK + capable hardware.
 
 ---
 

@@ -50,14 +50,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
 
       - name: Configure with sanitizers
-        run: >-
-          cmake -S . -B build-asan
-          -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+        run: cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DVOID_SANITIZE=ON
 
       - name: Build sanitized executable
         run: cmake --build build-asan --config Debug
+
+      - name: Run CTest under ASan, UBSan and LSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: ctest --test-dir build-asan --output-on-failure
 
       # The demo exercises all ten 3-of-5 quorums and malformed-share cases.
       # ASan/LSan and UBSan detect memory/UB defects, not cryptographic flaws.
@@ -72,3 +74,24 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1
         run: ./build-asan/void_cipher
+
+  v8-fail-closed:
+    name: v8 build (no liboqs, must fail closed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev libzmq3-dev cppzmq-dev pkg-config
+
+      - name: Configure v8 with sanitizers
+        run: cmake -S . -B build-v8 -DVOID_BUILD_V8=ON -DVOID_SANITIZE=ON
+
+      - name: Build
+        run: cmake --build build-v8
+
+      - name: Run CTest (without liboqs every network path must refuse to run)
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: ctest --test-dir build-v8 --output-on-failure

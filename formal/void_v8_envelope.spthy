@@ -1,0 +1,95 @@
+/*
+ * Void Cipher v8 - symbolic model of the client->node envelope (Tamarin).
+ *
+ * Models: hybrid KEM (ML-KEM-768 and X25519, each an abstract KEM), KDF over both secrets and the
+ * KEM ciphertexts, AEAD (symmetric-encryption builtin), pinned node public keys, per-request keys,
+ * and the node reply under a direction-separated key.
+ *
+ * NOT modelled: the MPC protocol, TLS between MPC parties, Shamir sharing, timing, replay cache,
+ * implementation bugs. A symbolic proof says nothing about those. See formal/README.md.
+ *
+ * Run:  tamarin-prover --prove formal/void_v8_envelope.spthy
+ * Expected: every lemma "verified" EXCEPT client_auth_missing, which is meant to be "falsified"
+ * (the protocol has no client authentication; this lemma documents it).
+ */
+theory VoidCipherV8Envelope
+begin
+
+builtins: symmetric-encryption
+
+// Each KEM is modelled as "encapsulate a fresh shared secret under the public key":
+// encap(ss, pk(sk)) is the ciphertext, decap(ct, sk) recovers ss. (Subterm-convergent.)
+functions: mpk/1, mencap/2, mdecap/2,             // ML-KEM-768 (abstract KEM)
+           xpk/1, xencap/2, xdecap/2,             // X25519 (abstract KEM)
+           kreq/4, kresp/4                        // HKDF, request / response direction
+equations: mdecap(mencap(ss, mpk(sk)), sk) = ss,
+           xdecap(xencap(ss, xpk(sk)), sk) = ss
+
+restriction OnlyOnceKeygen: "All N #i #j. Keygen(N) @ #i & Keygen(N) @ #j ==> #i = #j"
+restriction Equality: "All x y #i. Eq(x, y) @ #i ==> x = y"
+
+rule Node_Keygen:
+  [ Fr(~msk), Fr(~xsk) ]
+  --[ Keygen($N) ]->
+  [ !NodeKeys($N, ~msk, ~xsk), !Pk($N, mpk(~msk), xpk(~xsk)), Out(<mpk(~msk), xpk(~xsk)>) ]
+
+// Adversary capabilities: break one component's secret key (e.g. a quantum attacker on X25519,
+// or a future cryptanalytic break of ML-KEM).
+rule Reveal_MLKEM: [ !NodeKeys($N, msk, xsk) ] --[ RevM($N) ]-> [ Out(msk) ]
+rule Reveal_X25519: [ !NodeKeys($N, msk, xsk) ] --[ RevX($N) ]-> [ Out(xsk) ]
+
+rule Client_Send:
+  let c1 = mencap(~ss1, pm)
+      c2 = xencap(~ss2, px)
+      k  = kreq(~ss1, ~ss2, c1, c2)
+      kr = kresp(~ss1, ~ss2, c1, c2)
+  in
+  [ !Pk($N, pm, px), Fr(~ss1), Fr(~ss2), Fr(~share) ]
+  --[ ClientSent($N, ~share, c1) ]->
+  [ Out(<c1, c2, senc(~share, k)>), ClientWait($N, c1, c2, kr) ]
+
+rule Node_Recv:
+  let kc    = kreq(mdecap(c1, msk), xdecap(c2, xsk), c1, c2)
+      kr    = kresp(mdecap(c1, msk), xdecap(c2, xsk), c1, c2)
+      share = sdec(e, kc)
+  in
+  [ !NodeKeys($N, msk, xsk), In(<c1, c2, e>) ]
+  // Eq models the AEAD tag check: decryption must succeed under the derived key.
+  --[ Eq(senc(share, kc), e), NodeAccepted($N, share, c1), NodeReplied($N, c1) ]->
+  [ Out(senc(<'ok', c1, c2>, kr)) ]
+
+rule Client_Recv:
+  [ ClientWait($N, c1, c2, kr), In(senc(<'ok', c1, c2>, kr)) ]
+  --[ ClientAccepted($N, c1) ]->
+  [ ]
+
+// Sanity: an honest run exists.
+lemma executable:
+  exists-trace
+  "Ex N s c #i #j. ClientSent(N, s, c) @ i & NodeAccepted(N, s, c) @ j & i < j"
+
+// Hybrid property, part 1: breaking ML-KEM alone does not reveal a share.
+lemma secrecy_needs_x25519_break:
+  "All N s c #i #j. ClientSent(N, s, c) @ i & K(s) @ j ==> (Ex #q. RevX(N) @ q)"
+
+// Hybrid property, part 2: breaking X25519 alone does not reveal a share (Store-Now-Decrypt-Later).
+lemma secrecy_needs_mlkem_break:
+  "All N s c #i #j. ClientSent(N, s, c) @ i & K(s) @ j ==> (Ex #q. RevM(N) @ q)"
+
+// Non-vacuity: with BOTH components broken the attacker really does learn the share. Together with the
+// two lemmas above this shows the hybrid needs both breaks, and that the secrecy lemmas are not trivially true.
+lemma secrecy_fails_if_both_broken:
+  exists-trace
+  "Ex N s c #i #j #q #r. ClientSent(N, s, c) @ i & K(s) @ j & RevM(N) @ q & RevX(N) @ r"
+
+// The client only accepts a reply that the pinned node produced (unless both keys are broken).
+lemma node_reply_authentic:
+  "All N c #i. ClientAccepted(N, c) @ i ==>
+      (Ex #j. NodeReplied(N, c) @ j) | ((Ex #r. RevM(N) @ r) & (Ex #q. RevX(N) @ q))"
+
+// EXPECTED: FALSIFIED. Anyone holding the node public keys can build a valid envelope, so a node
+// cannot tell who sent a share. Mitigation (not implemented): client authentication (ML-DSA / mTLS).
+lemma client_auth_missing:
+  "All N s c #i. NodeAccepted(N, s, c) @ i ==> (Ex #j. ClientSent(N, s, c) @ j)"
+
+end
