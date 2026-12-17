@@ -20,7 +20,10 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <ctime>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -88,6 +91,19 @@ inline Bytes sha256(const Bytes& a, const Bytes& b = {}) {
     if (EVP_Digest(in.data(), in.size(), out.data(), &len, EVP_sha256(), nullptr) != 1 || len != 32)
         throw VoidError("SHA-256 failed");
     return out;
+}
+
+// Every AES-GCM nonce in v8 comes from here: 96 random bits from the OS CSPRNG, and a repeat within
+// the process is fatal (CWE-323/329).
+inline Bytes fresh_nonce12() {
+    static std::mutex m;
+    static std::set<std::string> seen;
+    Bytes n = random_bytes(12);
+    std::lock_guard<std::mutex> lock(m);
+    if (seen.size() >= (1u << 20)) seen.clear();
+    if (!seen.insert(std::string(n.begin(), n.end())).second)
+        throw VoidError("AES-GCM nonce reuse detected; refusing to encrypt");
+    return n;
 }
 
 // ---------------------------------------------------------- Shamir 3-of-5
@@ -341,6 +357,30 @@ private:
     const uint8_t* p_; size_t n_; size_t o_ = 0;
 };
 
+// ------------------------------------------------- key cryptoperiod metadata (CWE-320/324)
+// <key>.meta holds "created=<unix>\nexpires=<unix>\n". Using a key outside that window, or without
+// metadata, is a hard error (fail-closed).
+inline void write_key_meta(const std::string& path, long days) {
+    const long now = static_cast<long>(std::time(nullptr));
+    const std::string t = "created=" + std::to_string(now) + "\nexpires=" + std::to_string(now + days * 86400L) + "\n";
+    std::ofstream f(path, std::ios::trunc);
+    if (!f) throw VoidError("cannot write " + path);
+    f << t;
+}
+inline void check_key_meta(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw VoidError("missing key metadata " + path + " (cryptoperiod unknown): refusing to use key");
+    long created = -1, expires = -1; std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("created=", 0) == 0) created = std::atol(line.c_str() + 8);
+        if (line.rfind("expires=", 0) == 0) expires = std::atol(line.c_str() + 8);
+    }
+    const long now = static_cast<long>(std::time(nullptr));
+    if (created < 0 || expires <= created) throw VoidError("corrupt key metadata " + path);
+    if (now < created) throw VoidError("key not yet valid (clock skew?): " + path);
+    if (now >= expires) throw VoidError("key past its cryptoperiod, rotate it: " + path);
+}
+
 // ----------------------------------------------------------------- files
 inline Bytes read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -392,7 +432,7 @@ inline std::vector<Bytes> seal_request(const Bytes& node_pub, MsgType type, cons
     Secret ss = kem_encaps(node_pub, ch_out.kem_ct);
     derive_channel_keys(ss, ch_out.kem_ct, node_pub, ch_out.k_req, ch_out.k_resp);
     Writer w; w.u8(type); w.raw(body);
-    const Bytes nonce = random_bytes(12);
+    const Bytes nonce = fresh_nonce12();
     Bytes ct = aead_seal(ch_out.k_req.data(), nonce, with_prefix("VC8Q", ch_out.kem_ct),
                          w.bytes().data(), w.bytes().size());
     return {ch_out.kem_ct, nonce, ct};

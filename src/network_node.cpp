@@ -10,6 +10,7 @@
 
 #include "mpc_backend.h"
 
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <unordered_set>
@@ -54,6 +55,7 @@ public:
         const std::string sec_path = key_path(dir, id, "sec");
         if (stat(sec_path.c_str(), &st) != 0) throw VoidError("missing " + sec_path + " (run keygen)");
         if ((st.st_mode & 077) != 0) throw VoidError(sec_path + " must be mode 0600");
+        check_key_meta(key_path(dir, id, "meta"));            // cryptoperiod: fail-closed when expired
         pub_ = read_file(key_path(dir, id, "pub"));
         Bytes s = read_file(sec_path);
         sec_ = Secret(s.data(), s.size());
@@ -83,7 +85,7 @@ public:
                 status = kError;
             }
             Writer w; w.u8(status); w.raw(body.data(), body.size());
-            const Bytes nonce = random_bytes(12);
+            const Bytes nonce = fresh_nonce12();
             Bytes ct = aead_seal(k_resp.data(), nonce, with_prefix("VC8R", kem_ct),
                                  w.bytes().data(), w.bytes().size());
             return {nonce, ct};
@@ -157,6 +159,9 @@ int cmd_keygen(const std::map<std::string, std::string>& a) {
     KemKeypair kp = kem_keygen();
     write_file(key_path(dir, id, "pub"), kp.pub, 0644);
     write_file(key_path(dir, id, "sec"), Bytes(kp.sec.data(), kp.sec.data() + kp.sec.size()), 0600);
+    const long days = std::stol(opt(a, "cryptoperiod-days", "90"));
+    if (days < 1 || days > 730) throw VoidError("--cryptoperiod-days must be 1..730");
+    write_key_meta(key_path(dir, id, "meta"), days);
     std::cout << "wrote " << key_path(dir, id, "pub") << " (distribute to clients out of band)\n"
               << "pubkey SHA-256: " << hex(sha256(kp.pub)) << "\n";
     return 0;
@@ -207,6 +212,33 @@ int cmd_selftest(const std::map<std::string, std::string>&) {
     try { kem_decaps(Bytes(ch.kem_ct.begin(), ch.kem_ct.end() - 1), kp.sec); throw VoidError("selftest: short ct accepted"); }
     catch (const VoidError& e) { if (std::string(e.what()).find("selftest") != std::string::npos) throw; }
     std::cout << "[PASS] wrong key and malformed lengths rejected\n";
+
+    // 6. downgrade: an ML-KEM-only (classical component missing) public key must be refused
+    try { Bytes c2; kem_encaps(Bytes(kp.pub.begin(), kp.pub.begin() + kMlkemPk), c2); throw VoidError("selftest: downgraded key accepted"); }
+    catch (const VoidError& e) { if (std::string(e.what()).find("selftest") != std::string::npos) throw; }
+    std::cout << "[PASS] downgrade to single-algorithm key refused\n";
+
+    // 7. nonce registry: random 96-bit nonces never repeat in-process
+    std::set<std::string> uniq;
+    for (int i = 0; i < 2000; ++i) { const Bytes nn = fresh_nonce12(); if (!uniq.insert(hex(nn)).second) throw VoidError("selftest: duplicate nonce"); }
+    std::cout << "[PASS] fresh AES-GCM nonces are unique\n";
+
+    // 8. uniform errors: every kind of malformed/forged request yields byte-identical replies
+    char tmpl[] = "/tmp/void-selftest-XXXXXX";
+    if (!mkdtemp(tmpl)) throw VoidError("selftest: mkdtemp failed");
+    const std::string d = tmpl;
+    write_file(key_path(d, 1, "pub"), kp.pub, 0644);
+    write_file(key_path(d, 1, "sec"), Bytes(kp.sec.data(), kp.sec.data() + kp.sec.size()), 0600);
+    write_key_meta(key_path(d, 1, "meta"), 1);
+    Node node(1, d, nullptr);
+    const std::vector<Bytes> r1 = node.handle({Bytes{1, 2, 3}});
+    const std::vector<Bytes> r2 = node.handle({random_bytes(kem_ct_len()), random_bytes(12), random_bytes(64)});
+    const std::vector<Bytes> r3 = node.handle({ch.kem_ct, nonce, random_bytes(40)});
+    Bytes forged = sealed; forged.back() ^= 1;
+    const std::vector<Bytes> r4 = node.handle({ch.kem_ct, nonce, forged});
+    if (!(r1 == r2 && r2 == r3 && r3 == r4 && r1.size() == 1)) throw VoidError("selftest: error replies are distinguishable");
+    std::filesystem::remove_all(d);
+    std::cout << "[PASS] malformed, forged and tampered requests get identical error replies\n";
     return 0;
 }
 

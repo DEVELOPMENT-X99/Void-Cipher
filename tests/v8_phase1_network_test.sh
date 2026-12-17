@@ -40,7 +40,7 @@ pass "5 shares delivered over TCP inside ML-KEM envelopes"
 pass "void_cipher --network-mode delegates to void_client"
 
 # Wrong pinned key for node 1 => reply cannot be authenticated => client must refuse.
-mkdir -p "$T/badkeys"; cp "$T/keys/"*.pub "$T/badkeys/"; cp "$T/keys/node2.kem.pub" "$T/badkeys/node1.kem.pub"
+mkdir -p "$T/badkeys"; cp "$T/keys/"*.pub "$T/keys/"*.meta "$T/badkeys/"; cp "$T/keys/node2.kem.pub" "$T/badkeys/node1.kem.pub"
 "$CLIENT" provision --dir "$T/badkeys" --endpoints "$EP" --in "$T/m.txt" --record-out "$T/rec3.bin" \
     >/dev/null 2>&1 && fail "client accepted a node with a wrong pinned key"
 pass "wrong pinned node key rejected"
