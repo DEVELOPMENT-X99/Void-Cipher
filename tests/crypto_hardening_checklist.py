@@ -59,6 +59,20 @@ item("C8  hybrid X25519 + ML-KEM-768, either component failing aborts (SP 800-22
                                   "tampered X25519 component rejected", "low-order X25519 point rejected")))
 item("C9  static scan of all sources for forbidden patterns passes",
      run("python3", os.path.join(ROOT, "tests/forbidden_patterns_test.py"), ROOT).returncode == 0)
+e1 = run(NODE, "enclave-check"); e2 = run(NODE, "enclave-check", "--allow-software-enclave")
+item("C10 enclave interface fails closed unless --allow-software-enclave; software fallback never attests or claims hardware",
+     e1.returncode != 0 and "FAIL-CLOSED" in e1.stderr and "HUMAN ACTION REQUIRED" in e1.stderr
+     and e2.returncode == 0 and "hardware_backed=no" in e2.stderr and "cannot produce a hardware attestation" in e2.stderr,
+     e1.stderr + e2.stderr)
+blocked.append("HUMAN ACTION REQUIRED: SGX/TrustZone SDK + capable hardware (no hardware enclave backend exists)")
+try:
+    model = read("formal/void_v8_envelope.spthy")
+except OSError:
+    model = ""
+item("C11 formal model present with hybrid-secrecy, reply-authenticity and the expected-falsified client-auth lemma",
+     all(x in model for x in ("secrecy_needs_x25519_break", "secrecy_needs_mlkem_break", "secrecy_fails_if_both_broken",
+                              "node_reply_authentic", "client_auth_missing", "EXPECTED: FALSIFIED")))
+blocked.append("HUMAN ACTION REQUIRED: re-run the Tamarin model with a Maude version on Tamarin's supported list (3.2.1+) before citing it")
 for b in blocked: print(b)
 bad = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(bad)}/{len(results)} checklist items pass" + (f"; FAILED: {bad}" if bad else ""))

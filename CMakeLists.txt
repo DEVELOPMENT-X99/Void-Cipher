@@ -1,6 +1,17 @@
 cmake_minimum_required(VERSION 3.10)
 project(VoidCipher LANGUAGES CXX)
 
+# Phase 6: sanitizer build (AddressSanitizer + LeakSanitizer on Linux + UndefinedBehaviorSanitizer).
+#   cmake -S . -B build-san -DVOID_SANITIZE=ON && cmake --build build-san && ctest --test-dir build-san
+option(VOID_SANITIZE "Build with ASan/LSan/UBSan" OFF)
+if(VOID_SANITIZE)
+  if(MSVC)
+    message(FATAL_ERROR "VOID_SANITIZE needs GCC or Clang (use the Linux CI job)")
+  endif()
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -g)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(CTest)
@@ -113,6 +124,17 @@ if(VOID_BUILD_V8)
     add_custom_command(TARGET ${tgt} POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:${tgt}> $<TARGET_FILE_DIR:${tgt}>/${alias})
   endforeach()
+
+  # Phase 6 benchmark: local AES-GCM baseline + orchestrated networked run (needs liboqs and MP-SPDZ)
+  add_executable(void_bench_local src/bench_local.cpp)
+  target_compile_features(void_bench_local PRIVATE cxx_std_17)
+  target_include_directories(void_bench_local PRIVATE src ${CPPZMQ_INCLUDE_DIR})
+  target_link_libraries(void_bench_local PRIVATE ${VOID_V8_LIBS} Threads::Threads)
+  target_compile_definitions(void_bench_local PRIVATE ${VOID_V8_DEFS})
+  add_custom_target(bench
+    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/bench.py $<TARGET_FILE_DIR:network_node> ${MPSPDZ_ROOT} 20
+    DEPENDS network_node network_client void_bench_local
+    COMMENT "Running v8 benchmark (networked 3-of-5 vs local AES-GCM)")
 
   # Test-only client that can export key/shares for the memory-isolation test (never installed).
   add_executable(void_client_testhooks src/network_client.cpp)

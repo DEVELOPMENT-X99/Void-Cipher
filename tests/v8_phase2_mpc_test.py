@@ -52,17 +52,24 @@ def regions(pid):
                 continue
             a, b = (int(x, 16) for x in parts[0].split("-"))
             yield a, b - a
+CHUNK, OVERLAP, MAX_REGION = 16 << 20, 64, 1 << 30   # skip >1 GiB mappings (e.g. ASan shadow memory)
 def scan(pid, needles):
     found = set()
     try:
         with open(f"/proc/{pid}/mem", "rb", 0) as mem:
             for start, size in regions(pid):
-                try:
-                    mem.seek(start); data = mem.read(size)
-                except (OSError, ValueError, OverflowError):
+                if size > MAX_REGION:
                     continue
-                for name, n in needles.items():
-                    if n in data: found.add(name)
+                off, tail = 0, b""
+                while off < size:
+                    n = min(CHUNK, size - off)
+                    try:
+                        mem.seek(start + off); data = tail + mem.read(n)
+                    except (OSError, ValueError, OverflowError, MemoryError):
+                        break
+                    for name, nd in needles.items():
+                        if nd in data: found.add(name)
+                    tail = data[-OVERLAP:]; off += n
     except (FileNotFoundError, PermissionError, ProcessLookupError):
         pass
     return found
@@ -114,22 +121,27 @@ for i in (1, 2, 3, 4, 5):
 ok("each node holds only its own share (positive control found, master key absent)")
 
 # ---- real MPC decryption with concurrent memory scanning ------------------------------
-dec = subprocess.Popen([CLIENT, "decrypt", "--dir", keys, "--endpoints", EP, "--record", rec],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+# Three consecutive decryptions (the MPC itself can finish in well under a second), then a final scan of
+# the nodes after completion, so freed-but-not-wiped key copies would also be found.
 samples, leaked = 0, set()
-while dec.poll() is None:
-    targets = [node_pid[i] for i in (1, 3, 5)] + pids_by_cmd("malicious-rep-bin-party.x")
-    for pid in targets:
-        leaked |= {n for n in scan(pid, {"master": master}) }
-        samples += 1
-    time.sleep(0.2)
-out, err = dec.communicate()
-if dec.returncode: fail("decrypt failed: " + err.decode())
-if out.rstrip(b"\n") != PLAINTEXT: fail(f"plaintext mismatch: {out!r}")
-ok("3-party MPC decryption returned the exact plaintext")
-if leaked: fail("MASTER KEY FOUND IN PROCESS MEMORY during MPC")
-if samples < 6: fail(f"too few memory samples ({samples}); test is not meaningful")
-ok(f"master key absent from all node + MPC-party memory ({samples} samples)")
+for round_no in range(3):
+    dec = subprocess.Popen([CLIENT, "decrypt", "--dir", keys, "--endpoints", EP, "--record", rec],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    while dec.poll() is None:
+        targets = [node_pid[i] for i in (1, 3, 5)] + pids_by_cmd("malicious-rep-bin-party.x")
+        for pid in targets:
+            leaked |= scan(pid, {"master": master})
+            samples += 1
+        time.sleep(0.05)
+    out, err = dec.communicate()
+    if dec.returncode: fail("decrypt failed: " + err.decode())
+    if out.rstrip(b"\n") != PLAINTEXT: fail(f"plaintext mismatch: {out!r}")
+for i in (1, 2, 3, 4, 5):
+    leaked |= scan(node_pid[i], {"master": master}); samples += 1
+ok("3 consecutive 3-party MPC decryptions returned the exact plaintext")
+if leaked: fail("MASTER KEY FOUND IN PROCESS MEMORY during or after MPC")
+if samples < 8: fail(f"too few memory samples ({samples}); test is not meaningful")
+ok(f"master key absent from all node + MPC-party memory ({samples} scans)")
 
 # ---- tamper: flipped tag byte must be rejected, nothing released ----------------------
 b = bytearray(open(rec, "rb").read()); b[8 + 16 + 12] ^= 1

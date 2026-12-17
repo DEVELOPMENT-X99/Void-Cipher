@@ -31,6 +31,11 @@ sequenceDiagram
 - **No reconstruct function** exists in v8 code. `tests/v8_phase2_mpc_test.py` scans node and MPC-party memory for the
   master key during a real decryption (a regression check, not a proof).
 
+## Enclave readiness and formal model
+`src/enclave.h` is an interface with a fail-closed software fallback (see the README threat-model section); there is no
+hardware backend. `formal/void_v8_envelope.spthy` is a Tamarin model of the hybrid envelope; its results and limits are in
+`formal/README.md`. Benchmarks are in `docs/BENCHMARKS.md`.
+
 ## Known limits
 Party 0 (node 1) learns the plaintext; the provisioning client briefly holds the master key; clients are not
 authenticated; shares live only in node RAM; record size is capped (plaintext 64 B, AAD 32 B). Full list: `HUMAN_TASKS.md`.

@@ -86,3 +86,10 @@ network_client decrypt   --dir PUBKEYS --endpoints $EP --record rec.bin
       e.g. ML-DSA or Ed25519 trust anchor. Today only the fail-closed interface exists; no signature scheme is implemented.
 - [ ] Rotate node keys before expiry: re-run `keygen`, redistribute `*.kem.pub` and `*.kem.meta` out of band.
 - [ ] The pattern gate scans `src/`, `mpc/`, `tests/`, `docker/`; `legacy/` is excluded (intentionally flawed v1).
+
+## I. Phase 5 and 6 status
+- [ ] HUMAN ACTION REQUIRED: SGX/TrustZone SDK + capable hardware. Today only `src/enclave.h` (interface + fail-closed software
+      fallback) exists. Never enable `--allow-software-enclave` for real data.
+- [ ] Re-run `formal/void_v8_envelope.spthy` with a Tamarin-supported Maude (3.2.1+); the authoring run used Maude 3.2 (warned, ran, 0 wellformedness issues).
+- [ ] Re-run `cmake --build build --target bench` on your real topology; sandbox numbers are single-host loopback.
+- [ ] Sanitizer build: `cmake -S . -B build-san -DVOID_SANITIZE=ON -DVOID_BUILD_V8=ON ...` then `ctest --test-dir build-san`.
