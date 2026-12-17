@@ -129,7 +129,19 @@ int cmd_provision(const std::map<std::string, std::string>& a) {
         Bytes sealed = aead_seal(master.data(), rec.nonce, rec.aad, plain.data(), plain.size());
         rec.ct.assign(sealed.begin(), sealed.end() - 16);
         rec.tag.assign(sealed.end() - 16, sealed.end());
+#if defined(VOID_TEST_HOOKS)
+        // Test-only build (void_client_testhooks): export key + shares so the isolation test can
+        // scan node memory for them. Never compiled into the production void_client.
+        std::vector<Share> shares = shamir_split_3_of_5(master);
+        if (a.count("test-dump")) {
+            std::string d = "master " + hex(master.data(), 32) + "\n";
+            for (const Share& s : shares) d += "share" + std::to_string(s.x) + " " + hex(s.y.data(), 32) + "\n";
+            write_file(a.at("test-dump"), Bytes(d.begin(), d.end()), 0600);
+        }
+        for (const Share& s : shares) {
+#else
         for (const Share& s : shamir_split_3_of_5(master)) {
+#endif
             Writer w; w.raw(rec.session); w.u8(s.x); w.blob(s.y.data(), s.y.size());
             reqs.push_back({s.x, {kStoreShare, w.bytes()}});
         }

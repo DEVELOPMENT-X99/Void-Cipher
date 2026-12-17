@@ -52,7 +52,9 @@ services:
     profiles: ["client"]
 
 networks:
-  void_v8: {}
+  void_v8:
+    driver: bridge
+    internal: true       # containers talk over real TCP to each other only; no outside access
 
 volumes:
   pubkeys:

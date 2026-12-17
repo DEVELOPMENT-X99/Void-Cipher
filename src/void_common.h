@@ -190,49 +190,94 @@ inline Secret hkdf_sha256(const Secret& ikm, const Bytes& salt, const std::strin
     return out;
 }
 
-// ------------------------------------------------------- ML-KEM-768 (liboqs)
-struct KemKeypair { Bytes pub; Secret sec; };
+// ----------------------------- hybrid KEM: X25519 + ML-KEM-768 (concatenation combiner)
+// Node public key  = ML-KEM-768 pk (1184) || X25519 pk (32)
+// KEM ciphertext   = ML-KEM-768 ct (1088) || client ephemeral X25519 pk (32)
+// Shared secret    = ML-KEM ss (32) || X25519 ss (32), fed to HKDF with the full transcript
+// (NIST SP 800-227 style hybrid). There is no negotiation: both components are always present,
+// lengths are fixed, and failure of EITHER component aborts => no downgrade path (CWE-757).
+struct KemKeypair { Bytes pub; Secret sec; };   // sec = ML-KEM sk (2400) || X25519 sk (32)
+constexpr size_t kMlkemPk = 1184, kMlkemSk = 2400, kMlkemCt = 1088, kX25519 = 32;
+
+struct PkeyDel { void operator()(EVP_PKEY* k) const { EVP_PKEY_free(k); } };
+struct PctxDel { void operator()(EVP_PKEY_CTX* k) const { EVP_PKEY_CTX_free(k); } };
+using Pkey = std::unique_ptr<EVP_PKEY, PkeyDel>;
+
+inline Pkey x25519_generate() {
+    Pkey k(EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519"));
+    if (!k) throw VoidError("X25519 keygen failed");
+    return k;
+}
+inline Bytes x25519_raw_pub(EVP_PKEY* k) {
+    size_t n = kX25519; Bytes b(n);
+    if (EVP_PKEY_get_raw_public_key(k, b.data(), &n) != 1 || n != kX25519) throw VoidError("X25519 export failed");
+    return b;
+}
+inline Secret x25519_derive(EVP_PKEY* priv, const uint8_t* peer_pub) {
+    Pkey peer(EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, nullptr, peer_pub, kX25519));
+    std::unique_ptr<EVP_PKEY_CTX, PctxDel> ctx(priv ? EVP_PKEY_CTX_new(priv, nullptr) : nullptr);
+    size_t n = kX25519; Secret ss(n);
+    // OpenSSL fails the derivation for low-order peer points (all-zero output): treated as fatal.
+    if (!peer || !ctx || EVP_PKEY_derive_init(ctx.get()) != 1 || EVP_PKEY_derive_set_peer(ctx.get(), peer.get()) != 1 ||
+        EVP_PKEY_derive(ctx.get(), ss.data(), &n) != 1 || n != kX25519)
+        throw VoidError("X25519 key agreement failed");
+    return ss;
+}
 
 #if defined(VOID_HAS_LIBOQS)
 struct KemDel { void operator()(OQS_KEM* k) const { OQS_KEM_free(k); } };
 inline std::unique_ptr<OQS_KEM, KemDel> kem_new() {
     std::unique_ptr<OQS_KEM, KemDel> k(OQS_KEM_new(OQS_KEM_alg_ml_kem_768));
     if (!k) throw VoidError("liboqs was built without ML-KEM-768 (need liboqs >= 0.12)");
-    // FIPS 203 ML-KEM-768 parameter sizes.
-    if (k->length_public_key != 1184 || k->length_secret_key != 2400 ||
-        k->length_ciphertext != 1088 || k->length_shared_secret != 32)
+    if (k->length_public_key != kMlkemPk || k->length_secret_key != kMlkemSk ||
+        k->length_ciphertext != kMlkemCt || k->length_shared_secret != 32)
         throw VoidError("unexpected ML-KEM-768 parameter sizes");
     return k;
 }
-inline size_t kem_ct_len() { return kem_new()->length_ciphertext; }
+inline size_t kem_ct_len() { (void)kem_new(); return kMlkemCt + kX25519; }
 inline KemKeypair kem_keygen() {
     auto k = kem_new();
-    KemKeypair kp{Bytes(k->length_public_key), Secret(k->length_secret_key)};
+    KemKeypair kp{Bytes(kMlkemPk), Secret(kMlkemSk + kX25519)};
     if (OQS_KEM_keypair(k.get(), kp.pub.data(), kp.sec.data()) != OQS_SUCCESS)
         throw VoidError("ML-KEM keygen failed");
+    Pkey x = x25519_generate();
+    const Bytes xp = x25519_raw_pub(x.get());
+    kp.pub.insert(kp.pub.end(), xp.begin(), xp.end());
+    size_t n = kX25519;
+    if (EVP_PKEY_get_raw_private_key(x.get(), kp.sec.data() + kMlkemSk, &n) != 1 || n != kX25519)
+        throw VoidError("X25519 private export failed");
     return kp;
 }
 inline Secret kem_encaps(const Bytes& pub, Bytes& ct_out) {
     auto k = kem_new();
-    if (pub.size() != k->length_public_key) throw VoidError("bad ML-KEM public key length");
-    ct_out.assign(k->length_ciphertext, 0);
-    Secret ss(k->length_shared_secret);
+    if (pub.size() != kMlkemPk + kX25519) throw VoidError("bad hybrid public key length");
+    ct_out.assign(kMlkemCt, 0);
+    Secret ss(64);
     if (OQS_KEM_encaps(k.get(), ct_out.data(), ss.data(), pub.data()) != OQS_SUCCESS)
         throw VoidError("ML-KEM encapsulation failed");
+    Pkey eph = x25519_generate();
+    const Bytes ep = x25519_raw_pub(eph.get());
+    Secret xs = x25519_derive(eph.get(), pub.data() + kMlkemPk);
+    std::memcpy(ss.data() + 32, xs.data(), 32);
+    ct_out.insert(ct_out.end(), ep.begin(), ep.end());
     return ss;
 }
 inline Secret kem_decaps(const Bytes& ct, const Secret& sec) {
     auto k = kem_new();
-    if (ct.size() != k->length_ciphertext || sec.size() != k->length_secret_key)
-        throw VoidError("bad ML-KEM input length");
-    Secret ss(k->length_shared_secret);
+    if (ct.size() != kMlkemCt + kX25519 || sec.size() != kMlkemSk + kX25519)
+        throw VoidError("bad hybrid KEM input length");
+    Secret ss(64);
     if (OQS_KEM_decaps(k.get(), ss.data(), ct.data(), sec.data()) != OQS_SUCCESS)
         throw VoidError("ML-KEM decapsulation failed");
+    Pkey priv(EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, sec.data() + kMlkemSk, kX25519));
+    if (!priv) throw VoidError("X25519 private key load failed");
+    Secret xs = x25519_derive(priv.get(), ct.data() + kMlkemCt);
+    std::memcpy(ss.data() + 32, xs.data(), 32);
     return ss;
 }
 #else
 [[noreturn]] inline void kem_unavailable() {
-    throw VoidError("FAIL-CLOSED: built without liboqs (VOID_HAS_LIBOQS). ML-KEM-768 is "
+    throw VoidError("FAIL-CLOSED: built without liboqs (VOID_HAS_LIBOQS). Hybrid X25519+ML-KEM-768 is "
                     "unavailable, so no key material may be transmitted. See HUMAN_TASKS.md.");
 }
 inline size_t kem_ct_len() { kem_unavailable(); }
@@ -250,8 +295,8 @@ inline void derive_channel_keys(const Secret& ss, const Bytes& kem_ct, const Byt
                                 Secret& k_req, Secret& k_resp) {
     const Bytes pub_hash = sha256(node_pub);
     const std::string tag(pub_hash.begin(), pub_hash.end());
-    k_req = hkdf_sha256(ss, kem_ct, "VoidCipher-v8/req/" + tag, 32);
-    k_resp = hkdf_sha256(ss, kem_ct, "VoidCipher-v8/resp/" + tag, 32);
+    k_req = hkdf_sha256(ss, kem_ct, "VoidCipher-v8/X25519+MLKEM768/req/" + tag, 32);
+    k_resp = hkdf_sha256(ss, kem_ct, "VoidCipher-v8/X25519+MLKEM768/resp/" + tag, 32);
 }
 
 inline Bytes with_prefix(const char* p, const Bytes& b) {
@@ -337,13 +382,12 @@ constexpr size_t kMaxCt = 64, kMaxAad = 32;
 inline std::vector<Bytes> seal_request(const Bytes& node_pub, MsgType type, const Bytes& body,
                                        Channel& ch_out) {
     // ---------------------------------------------------------------------
-    // STORE-NOW-DECRYPT-LATER MITIGATION: the Shamir share / ciphertext
-    // request never travels under classical key exchange. The AEAD key is
-    // derived solely from an ML-KEM-768 (FIPS 203) shared secret, so a
-    // recorded transcript cannot be opened later by a quantum adversary who
-    // breaks ECDH/RSA. (ML-KEM gives confidentiality only; node authenticity
-    // comes from the pinned node public key, client authorization is out of
-    // scope - see HUMAN_TASKS.md.)
+    // STORE-NOW-DECRYPT-LATER MITIGATION: the AEAD key is derived from BOTH an
+    // ML-KEM-768 (FIPS 203) and an X25519 shared secret (hybrid). A recorded
+    // transcript cannot be opened later by a quantum adversary who breaks X25519,
+    // and a flaw in the newer ML-KEM cannot expose it to a classical attacker either.
+    // (Confidentiality only; node authenticity comes from the pinned node public
+    // key, client authorization is out of scope - see HUMAN_TASKS.md.)
     // ---------------------------------------------------------------------
     Secret ss = kem_encaps(node_pub, ch_out.kem_ct);
     derive_channel_keys(ss, ch_out.kem_ct, node_pub, ch_out.k_req, ch_out.k_resp);

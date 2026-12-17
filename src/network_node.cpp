@@ -137,8 +137,8 @@ private:
         std::cerr << "[node " << id_ << "] MPC decrypt, party " << job.party_index << " via "
                   << backend_->name() << "\n";
         MpcResult res = backend_->decrypt_aes256_gcm(job);
+        if (job.party_index != 0) return {kOk, Secret()};          // only party 0 learns verdict + plaintext
         if (!res.authentic) return {kAuthFail, Secret()};
-        if (job.party_index != 0) return {kOk, Secret()};          // only party 0 receives plaintext
         return {kOk, std::move(res.plaintext)};
     }
 
@@ -163,22 +163,50 @@ int cmd_keygen(const std::map<std::string, std::string>& a) {
 }
 
 int cmd_selftest(const std::map<std::string, std::string>&) {
+    auto open_with = [](const Secret& req_key, const Bytes& nonce, const Bytes& sealed) {
+        try { aead_open(req_key.data(), nonce, {}, sealed); return true; } catch (const VoidError&) { return false; }
+    };
+    auto derive = [](const Secret& ss, const Bytes& ct, const Bytes& pub) {
+        Secret rq, rs; derive_channel_keys(ss, ct, pub, rq, rs); return rq;
+    };
     KemKeypair kp = kem_keygen();
     Channel ch;
     Secret ss = kem_encaps(kp.pub, ch.kem_ct);
-    Secret a_req, a_resp, b_req, b_resp;
-    derive_channel_keys(ss, ch.kem_ct, kp.pub, a_req, a_resp);
-    Secret ss2 = kem_decaps(ch.kem_ct, kp.sec);
-    derive_channel_keys(ss2, ch.kem_ct, kp.pub, b_req, b_resp);
     const Bytes nonce = random_bytes(12), msg{1, 2, 3, 4};
-    Bytes sealed = aead_seal(a_req.data(), nonce, {}, msg.data(), msg.size());
-    Secret opened = aead_open(b_req.data(), nonce, {}, sealed);
-    if (opened.size() != 4 || std::memcmp(opened.data(), msg.data(), 4) != 0)
-        throw VoidError("selftest: round trip mismatch");
-    sealed[0] ^= 1;
-    try { aead_open(b_req.data(), nonce, {}, sealed); throw VoidError("selftest: tamper accepted"); }
-    catch (const VoidError& e) { if (std::string(e.what()).find("tamper") != std::string::npos) throw; }
-    std::cout << "[PASS] ML-KEM-768 + HKDF + AES-256-GCM channel round trip, tamper rejected\n";
+    Secret k_send = derive(ss, ch.kem_ct, kp.pub);
+    const Bytes sealed = aead_seal(k_send.data(), nonce, {}, msg.data(), msg.size());
+
+    // 1. honest round trip
+    Secret k_recv = derive(kem_decaps(ch.kem_ct, kp.sec), ch.kem_ct, kp.pub);
+    Secret opened = aead_open(k_recv.data(), nonce, {}, sealed);
+    if (opened.size() != 4 || std::memcmp(opened.data(), msg.data(), 4) != 0) throw VoidError("selftest: round trip mismatch");
+    std::cout << "[PASS] hybrid X25519+ML-KEM-768 round trip\n";
+
+    // 2. tampered ML-KEM ciphertext: ML-KEM decaps "succeeds" (implicit rejection) but the key differs
+    Bytes bad = ch.kem_ct; bad[10] ^= 1;
+    if (open_with(derive(kem_decaps(bad, kp.sec), bad, kp.pub), nonce, sealed)) throw VoidError("selftest: tampered ML-KEM ct accepted");
+    std::cout << "[PASS] tampered ML-KEM ciphertext rejected\n";
+
+    // 3. tampered X25519 component
+    bad = ch.kem_ct; bad[kMlkemCt + 5] ^= 1;
+    bool x_rejected = false;
+    try { x_rejected = !open_with(derive(kem_decaps(bad, kp.sec), bad, kp.pub), nonce, sealed); }
+    catch (const VoidError&) { x_rejected = true; }
+    if (!x_rejected) throw VoidError("selftest: tampered X25519 share accepted");
+    std::cout << "[PASS] tampered X25519 component rejected\n";
+
+    // 4. low-order X25519 point (all zero) must hard-fail, not yield a predictable secret
+    bad = ch.kem_ct; std::fill(bad.begin() + kMlkemCt, bad.end(), 0);
+    try { kem_decaps(bad, kp.sec); throw VoidError("selftest: low-order X25519 point accepted"); }
+    catch (const VoidError& e) { if (std::string(e.what()).find("selftest") != std::string::npos) throw; }
+    std::cout << "[PASS] low-order X25519 point rejected\n";
+
+    // 5. wrong recipient key and truncated inputs
+    KemKeypair other = kem_keygen();
+    if (open_with(derive(kem_decaps(ch.kem_ct, other.sec), ch.kem_ct, kp.pub), nonce, sealed)) throw VoidError("selftest: wrong key accepted");
+    try { kem_decaps(Bytes(ch.kem_ct.begin(), ch.kem_ct.end() - 1), kp.sec); throw VoidError("selftest: short ct accepted"); }
+    catch (const VoidError& e) { if (std::string(e.what()).find("selftest") != std::string::npos) throw; }
+    std::cout << "[PASS] wrong key and malformed lengths rejected\n";
     return 0;
 }
 
@@ -206,7 +234,7 @@ int cmd_serve(const std::map<std::string, std::string>& a) {
     sock.set(zmq::sockopt::linger, 0);
     sock.bind(need(a, "bind"));
     std::cerr << "[node " << id << "] listening on " << need(a, "bind")
-              << " (ML-KEM-768 envelope, per-request keys)\n";
+              << " (hybrid X25519+ML-KEM-768 envelope, per-request keys)\n";
     for (;;) {
         auto frames = recv_frames(sock);
         if (!frames) continue;
