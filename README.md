@@ -1,12 +1,10 @@
-# Void Cipher v7.0: A Sovereign Threshold Cryptography Prototype
-## 🐳 Quick Start with Docker (Recommended)
-You can run the entire Void Cipher distributed simulation without installing any C++ compilers or OpenSSL dependencies.
-
-```bash
-docker-compose up --build
 <div align="center">
 
-### A cryptographic engineering retrospective and educational AEAD implementation
+# Void Cipher v8.0
+
+### Distributed threshold decryption prototype: hybrid X25519 + ML-KEM-768 and real 3-party MPC
+
+**Developed by [luka](https://github.com/DEVELOPMENT-X99)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563eb.svg?style=for-the-badge)](LICENSE)
 [![Language: C++17](https://img.shields.io/badge/C++-17-f97316.svg?style=for-the-badge&logo=cplusplus&logoColor=white)](https://isocpp.org/)
@@ -16,23 +14,54 @@ docker-compose up --build
 
 <img src=".github/assets/void-cipher-banner.svg" alt="Void Cipher project banner" width="100%">
 
-**How an intuitive encryption idea became a chain of cryptanalytic failures—and ultimately a deliberately bounded educational cipher.**
+**How an intuitive encryption idea became a chain of cryptanalytic failures, and then a bounded, tested distributed system.**
 
 </div>
 
 > [!CAUTION]
-> Void Cipher is a **research and education project**, not a reviewed cryptographic library.
-> v7.0 is a **non-production prototype** with a fully functional local 3-of-5 threshold simulation; the normal executable remains the v6 AES-256-GCM implementation.
-> Its optional Shamir demo uses GF(2^8) bytewise sharing and reconstructs a test secret in-process.
-> The networked demo is a same-process simulator, not production MPC. It requires OpenSSL 3.5+ for its ML-KEM-768 mode; authenticated node identity, distributed key generation, QKD, PUF, and enclave integrations are not implemented.
-> Neither the existing executable nor the v7 proposal has undergone an independent security audit.
-> Do **not** use this project to protect sensitive or production data.
-> For production use, prefer a vetted library with a maintained API, secure key management, and independent review.
+> Void Cipher is a **research and education project**, not a reviewed cryptographic library, and it has **not been independently audited**.
+> Do **not** use it to protect sensitive or production data. For production, use a vetted library with maintained key management and independent review.
+> The v6/v7 executable (`void_cipher`) is a local AES-256-GCM implementation plus an in-process 3-of-5 simulation that reconstructs the key in one process.
+> The v8 network system (`void_node` / `void_client`) is separate: it never reconstructs the key, but it still has known limits
+> (node 1 learns the plaintext, the provisioning client briefly holds the key, no client authentication; see [HUMAN_TASKS.md](HUMAN_TASKS.md)).
+
+## Project status
+
+| Phase | What | Status |
+|---|---|---|
+| 1 | Real network layer (ZeroMQ, `void_node` / `void_client`) | Done, tested in Docker |
+| 2 | Real 3-party MPC decryption (MP-SPDZ), key never reconstructed | Done, tested in Docker |
+| 3 | Hybrid X25519 + ML-KEM-768 handshake | Done, tested in Docker |
+| 4 | Crypto hardening and automated forbidden-pattern gate | Done, tested in Docker (v7 policy signature verifier still missing) |
+| 5 | Enclave interface (fail-closed, no SGX claim) | Next |
+| 6 | Benchmarks and formal protocol model | Next |
+
+## Quick start (v8, Docker)
+
+```bash
+docker build -f Dockerfile.v8 -t void-v8 .          # builds liboqs + MP-SPDZ, then runs the whole test suite
+docker compose -f docker-compose.v8.yml up -d        # 5 nodes on an isolated bridge network
+docker compose -f docker-compose.v8.yml run --rm client bash
+```
+
+Inside the client container:
+
+```bash
+EP=1=tcp://node1:5561,2=tcp://node2:5562,3=tcp://node3:5563,4=tcp://node4:5564,5=tcp://node5:5565
+echo "hello void v8" > m.txt
+network_client provision --dir /pubkeys --endpoints $EP --in m.txt --record-out /tmp/rec.bin --aad ctx
+network_client decrypt   --dir /pubkeys --endpoints $EP --record /tmp/rec.bin
+```
+
+The original v7 single-process simulator is still available with `docker-compose up --build` (file `docker-compose.yml`).
+Architecture and protocol details: [docs/ARCHITECTURE-v8.md](docs/ARCHITECTURE-v8.md).
 
 ---
 
 ## Table of Contents
 
+- [Project status](#project-status)
+- [Quick start (v8, Docker)](#quick-start-v8-docker)
 - [Why Void Cipher?](#why-void-cipher)
 - [v8.0 System Requirements](#v80-distributed-architecture---system-requirements)
 - [Abstract](#abstract)
@@ -556,16 +585,14 @@ behavior.
 
 ## v7 Research Status
 
-The source contains an educational GF(2^8) Shamir demonstration, a strict v7 version-header
-helper, policy interfaces, a local 3-of-5 pipeline, and an optional threaded network
-simulation. The network simulation uses ML-KEM-768 when built with OpenSSL 3.5+, but
-reconstructs the key at Node 1 and is not MPC. No distributed key generation, authenticated
-node identity, production network service, QKD, PUF, secure-enclave, or rollback-resistant
-storage implementation is provided. The v6 AES-256-GCM path remains available.
+The v6/v7 source (`src/void_cipher.cpp`) contains an educational GF(2^8) Shamir demonstration, a strict v7
+version-header helper, policy interfaces, a local 3-of-5 pipeline, and an optional threaded network simulation.
+That simulation reconstructs the key at Node 1 and is **not** MPC; it is kept for history and for the original tests.
 
-Before describing v7 as implemented, the project must select a concrete MPC construction,
-define and analyze its threat model, implement distributed key setup and authenticated
-decryption, evaluate malicious behavior and failures, and obtain independent review.
+**v8 supersedes it for anything distributed.** `void_node` / `void_client` run over real TCP, protect traffic with a
+hybrid X25519 + ML-KEM-768 envelope, and decrypt with a real MP-SPDZ Boolean circuit so no process reconstructs the key.
+Still not implemented: distributed key generation, client authentication, QKD, PUF, hardware enclaves, a concrete
+policy-signature verifier, and independent review. See [HUMAN_TASKS.md](HUMAN_TASKS.md).
 
 ---
 
@@ -573,19 +600,24 @@ decryption, evaluate malicious behavior and failures, and obtain independent rev
 
 ```text
 Void-Cipher/
-├── .github/
-│   └── workflows/build.yml      # Cross-platform CI
 ├── src/
-│   └── void_cipher.cpp         # v6 AES-GCM API, v5 decryption, and validation program
-├── legacy/
-│   └── legacy_v1_flawed.cpp    # Historical flawed prototype
-├── docs/
-│   ├── Void_Cipher_Report.tex  # Academic retrospective
-│   └── Cryptanalysis_Notes.md  # Vulnerabilities and fixes
-├── CMakeLists.txt
-├── CITATION.cff
-├── LICENSE
-└── README.md
+│   ├── void_cipher.cpp         # v6 AES-GCM API, v5 decryption, v7 demos, validation program
+│   ├── network_node.cpp        # v8 node (void_node): stores one share, runs MPC party
+│   ├── network_client.cpp      # v8 client (void_client): provision / decrypt
+│   ├── mpc_backend.h           # RealMPCBackend interface + MP-SPDZ wrapper
+│   └── void_common.h           # hybrid KEM, AEAD, HKDF, Shamir split, framing
+├── mpc/void_gcm_decrypt.mpc    # AES-256-GCM decryption as a 3-party Boolean circuit
+├── tests/                      # network, MPC isolation, forbidden-pattern gate, hardening checklist
+├── docker/                     # container entrypoint
+├── Dockerfile.v8               # v8 image (liboqs + MP-SPDZ + tests)
+├── docker-compose.v8.yml       # 5 nodes + client, isolated bridge network
+├── Dockerfile, docker-compose.yml   # original v7 simulator
+├── legacy/legacy_v1_flawed.cpp # Historical flawed prototype (excluded from scans)
+├── docs/                       # ARCHITECTURE-v8.md, report (.tex), cryptanalysis notes
+├── .github/                    # CI workflow and README assets
+├── HUMAN_TASKS.md              # exact manual steps and known limitations
+├── SECURITY.md, CITATION.cff, LICENSE
+└── CMakeLists.txt
 ```
 
 ---
@@ -597,7 +629,7 @@ Use the repository metadata in [CITATION.cff](CITATION.cff).
 ```bibtex
 @software{void_cipher_chronicles,
   title  = {Void Cipher Chronicles: A Cryptographic Retrospective},
-  author = {{DEVELOPMENT-X99}},
+  author = {luka},
   year   = {2026},
   url    = {https://github.com/DEVELOPMENT-X99/Void-Cipher},
   license = {MIT}
